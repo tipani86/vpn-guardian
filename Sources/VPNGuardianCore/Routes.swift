@@ -139,7 +139,8 @@ public enum RouteAnalysis {
     }
 
     /// Any non-scoped route inside 100.64/10 on a non-tunnel interface (e.g. ISP CGNAT on en0)
-    /// conflicts with Tailscale; otherwise 100.64/10 must use the verified Tailscale utun.
+    /// conflicts with Tailscale; otherwise 100.64/10 must use the verified Tailscale utun and no
+    /// other utun may hold any part of the range.
     public static func tailscale(_ routes: [Route], tailscaleRunning: Bool,
                                  tailscaleInterface: String?, astrillTunnel: String?) -> TailscaleRoute {
         let inRange = routes.filter { r in !r.isScoped && (r.cidr.map(IPv4CIDR.tailscaleCGNAT.contains) ?? false) }
@@ -150,7 +151,8 @@ public enum RouteAnalysis {
         guard let ts = tailscaleInterface else { return .unknownInterface }
         let exact = inRange.filter { $0.cidr == .tailscaleCGNAT }
         guard !exact.isEmpty else { return .missing }
-        if let other = exact.first(where: { $0.netif != ts }) {
+        // Exact /10 elsewhere, or a more-specific subrange on a competing utun, steals Tailscale traffic.
+        if let other = inRange.first(where: { $0.netif != ts && ($0.cidr == .tailscaleCGNAT || isTunnel($0.netif)) }) {
             return other.netif == astrillTunnel
                 ? .sharedWithAstrill(interface: other.netif)
                 : .mismatch(route: other.netif, tailscale: ts)

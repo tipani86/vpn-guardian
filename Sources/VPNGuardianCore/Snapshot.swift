@@ -130,8 +130,8 @@ extension TailscaleRoute {
         switch self {
         case .viaTunnel(let i): return "100.64/10 via \(i) (Tailscale interface)"
         case .physicalConflict(let i): return "Conflict: 100.64/10 range routed via physical \(i)"
-        case .sharedWithAstrill(let i): return "Conflict: 100.64/10 via Astrill tunnel \(i)"
-        case .mismatch(let r, let t): return "100.64/10 via \(r), but Tailscale address is on \(t)"
+        case .sharedWithAstrill(let i): return "Conflict: 100.64/10 range (or part) via Astrill tunnel \(i)"
+        case .mismatch(let r, let t): return "100.64/10 range (or part) via \(r), but Tailscale address is on \(t)"
         case .missing: return "No 100.64/10 route"
         case .unknownInterface: return "Tailscale interface not identified"
         case .notApplicable: return "Not checked (Tailscale not running)"

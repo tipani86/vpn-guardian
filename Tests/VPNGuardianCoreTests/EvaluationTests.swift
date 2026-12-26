@@ -117,6 +117,24 @@ final class EvaluationTests: XCTestCase {
         XCTAssertEqual(none.overall, .problem)
     }
 
+    func testCompetingTunnelSubrangeConflict() {
+        // Correct exact /10 on utun3, but a more-specific CGNAT subrange on another utun wins by longest match.
+        let viaAstrill = table(astrillRows + baseRows + tailscaleRows + ["100.80/12 10.8.0.1 UGSc utun4"])
+        XCTAssertEqual(Evaluator.evaluate(netstat: viaAstrill, tailscale: running, interfaces: interfaces).tailscaleRoute,
+                       .sharedWithAstrill(interface: "utun4"))
+        let viaOther = table(astrillRows + baseRows + tailscaleRows + ["100.101.0/24 link#40 UCS utun9"])
+        let s = Evaluator.evaluate(netstat: viaOther, tailscale: running, interfaces: interfaces)
+        XCTAssertEqual(s.tailscaleRoute, .mismatch(route: "utun9", tailscale: "utun3"))
+        XCTAssertEqual(s.overall, .problem)
+
+        // Scoped rows, lo0 and same-tunnel subranges stay healthy; the exact /10 is still required.
+        let ok = table(astrillRows + baseRows + tailscaleRows + ["100.80/12 10.8.0.1 UGScI utun4", "100.64.0.1/32 127.0.0.1 UH lo0"])
+        XCTAssertEqual(Evaluator.evaluate(netstat: ok, tailscale: running, interfaces: interfaces).tailscaleRoute,
+                       .viaTunnel(interface: "utun3"))
+        let noExact = table(astrillRows + baseRows + ["100.100.100.100/32 link#22 UCSg utun3"])
+        XCTAssertEqual(Evaluator.evaluate(netstat: noExact, tailscale: running, interfaces: interfaces).tailscaleRoute, .missing)
+    }
+
     func testStopped() {
         let json = #"{"BackendState":"Stopped","Self":{"Online":false,"TailscaleIPs":[]},"Health":["Tailscale is stopped."]}"#
         let stopped = TailscaleStatusParser.parse(Data(json.utf8))
