@@ -1,7 +1,10 @@
 #!/bin/bash
 # Builds the release from VERSION into dist/release/:
-#   VPN-Guardian-<version>.pkg  installs /Applications/VPN Guardian.app and the on-demand route helper
-#   VPN-Guardian-<version>.zip  the same signed app alone (without the helper it runs monitor-only)
+#   VPN-Guardian-<version>.pkg  installs /Applications/VPN Guardian.app, the on-demand route helper and the
+#                               root-only maintenance utility (route binding and offline uninstall)
+#   VPN-Guardian-<version>.zip  the monitor-only edition (bundle ID local.vpnguardian.monitor): it never repairs or
+#                               asks for administrator rights, even on a Mac where the helper is installed
+#   SHA256SUMS                  SHA-256 of both by file name: `shasum -a 256 -c SHA256SUMS` in the download folder
 # Usage: scripts/build-package.sh [codesign-identity [installer-identity]]
 #   codesign-identity   default "-" (ad hoc), passed to build-app.sh and helper-prepare.sh
 #   installer-identity  optional "Developer ID Installer: ..." for productsign; without it the .pkg is unsigned
@@ -27,16 +30,24 @@ PKGID="local.vpnguardian.pkg"     # stable receipt identifier
 OUT="dist/release"
 PKG="$OUT/VPN-Guardian-$VERSION.pkg"
 ZIP="$OUT/VPN-Guardian-$VERSION.zip"
+SUMS="$OUT/SHA256SUMS"
 for p in dist "$OUT"; do [[ ! -L $p ]] || die "$p is a symlink; refusing"; done
-for p in "$PKG" "$ZIP"; do [[ ! -e $p && ! -L $p ]] || die "$p already exists; move it aside first"; done
+for p in "$PKG" "$ZIP" "$SUMS"; do [[ ! -e $p && ! -L $p ]] || die "$p already exists; move it aside first"; done
 
 # preinstall and postinstall each carry the same checks; refuse to ship them drifted apart.
 common() { sed -n '/^# BEGIN COMMON/,/^# END COMMON/p' "packaging/scripts/$1"; }
 [[ -n $(common preinstall) && $(common preinstall) == "$(common postinstall)" ]] ||
     die "the COMMON blocks of packaging/scripts/preinstall and postinstall differ"
+MAINT_SRC=packaging/maintenance/local.vpnguardian.maintenance # installed as-is: it has no placeholders
+checks() { sed -n '/^# BEGIN CHECKS/,/^# END CHECKS/p' "$1"; }
+[[ -n $(checks "$MAINT_SRC") && $(checks "$MAINT_SRC") == "$(checks packaging/scripts/preinstall)" ]] ||
+    die "the CHECKS blocks of $MAINT_SRC and packaging/scripts/preinstall differ"
+! grep -q '@[A-Z0-9_]*@' "$MAINT_SRC" || die "$MAINT_SRC must not contain placeholders"
+bash -n "$MAINT_SRC"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+SUMS_TMP=""
+trap 'rm -rf "$WORK"; if [[ -n $SUMS_TMP ]]; then rm -f "$SUMS_TMP"; fi' EXIT
 mkdir "$WORK/app" "$WORK/helper" "$WORK/root" "$WORK/scripts" "$WORK/pkgs" "$WORK/resources"
 VPNG_APP_OUT="$WORK/app" bash scripts/build-app.sh "$IDENTITY"
 VPNG_HELPER_OUT="$WORK/helper" bash scripts/helper-prepare.sh "$IDENTITY"
@@ -47,9 +58,12 @@ mkdir -m 775 "$R/Applications"
 mkdir -m 755 "$R/Library" "$R/Library/PrivilegedHelperTools"
 A="$R/Applications/VPN Guardian.app"
 H="$R/Library/PrivilegedHelperTools/$LABEL"
+M="$R/Library/PrivilegedHelperTools/local.vpnguardian.maintenance" # = MaintenanceContract.path
 ditto "$WORK/app/VPN Guardian.app" "$A"
+chmod -R go-w "$A" # postinstall verifies this instead of changing ownership or modes in /Applications
 cp "$WORK/helper/$LABEL" "$H"
-chmod 555 "$H"
+cp "$MAINT_SRC" "$M"
+chmod 555 "$H" "$M"
 codesign --verify --strict "$A"
 codesign --verify --strict "$H"
 [[ $(plutil -extract CFBundleShortVersionString raw -o - "$A/Contents/Info.plist") == "$VERSION" &&
@@ -59,9 +73,11 @@ for b in "$A/Contents/MacOS/VPNGuardian" "$H"; do
 done
 [[ -z $(find "$A" -type l) ]] || die "the app bundle contains symlinks; postinstall would refuse it"
 HELPER_SHA="$(shasum -a 256 "$H" | cut -c1-64)"
+MAINT_SHA="$(shasum -a 256 "$M" | cut -c1-64)"
 
 for s in preinstall postinstall; do
-    sed -e "s/@BUILD@/$BUILD/" -e "s/@HELPER_SHA256@/$HELPER_SHA/" "packaging/scripts/$s" > "$WORK/scripts/$s"
+    sed -e "s/@BUILD@/$BUILD/" -e "s/@HELPER_SHA256@/$HELPER_SHA/" -e "s/@MAINT_SHA256@/$MAINT_SHA/" \
+        "packaging/scripts/$s" > "$WORK/scripts/$s"
     ! grep -q '@[A-Z0-9_]*@' "$WORK/scripts/$s" || die "unfilled placeholder in $s"
     bash -n "$WORK/scripts/$s"
     chmod 755 "$WORK/scripts/$s"
@@ -110,6 +126,14 @@ ditto -c -k --keepParent "$MONITOR" "$WORK/app.zip"
 mkdir -p "$OUT"
 mv "$WORK/product.pkg" "$PKG"
 mv "$WORK/app.zip" "$ZIP"
-shasum -a 256 "$PKG" "$ZIP"
-echo "Built $VERSION (build $BUILD, $ARCH); helper SHA-256 $HELPER_SHA."
+# File names only, so the check runs from any download folder. Written in full under a temporary name in the same
+# folder, then hard-linked into place: it appears complete or not at all, and ln never replaces an existing file.
+SUMS_TMP="$(mktemp "$OUT/.SHA256SUMS.XXXXXX")"
+(cd "$OUT" && shasum -a 256 "${PKG##*/}" "${ZIP##*/}") > "$SUMS_TMP"
+chmod 644 "$SUMS_TMP"
+ln "$SUMS_TMP" "$SUMS"
+rm "$SUMS_TMP"
+SUMS_TMP=""
+cat "$SUMS"
+echo "Built $VERSION (build $BUILD, $ARCH); helper SHA-256 $HELPER_SHA; maintenance SHA-256 $MAINT_SHA."
 [[ -n $INSTALLER_ID ]] || echo "Note: $PKG is unsigned; Gatekeeper may block opening it."
