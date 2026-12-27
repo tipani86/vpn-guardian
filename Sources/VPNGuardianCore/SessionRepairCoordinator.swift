@@ -211,8 +211,9 @@ public actor SessionRepairCoordinator {
                 return await disconnectAndRestore(network: decided.network, epoch: epoch)
             }
             if case .viaTunnel = after.snapshot.tailscaleRoute { return .prefixReclaimed(reconnected: false) }
-            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on.
-            guard epoch == restoreEpoch, after.network == decided.network,
+            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on, and
+            // with fresh proof the internet is reachable, so an outage during the helper request never stops it.
+            guard epoch == restoreEpoch, after.network == decided.network, Self.connectivityVerified(after),
                   after.snapshot.tailscale.isRunning, after.facts.tailscaleIntentOn else {
                 return .prefixReclaimed(reconnected: false)
             }
@@ -220,6 +221,15 @@ public actor SessionRepairCoordinator {
             return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
         }
         return await disconnectAndRestore(network: decided.network, epoch: epoch)
+    }
+
+    /// Public IPv4 works the way traffic currently leaves: through a verified healthy Astrill, or directly with it off.
+    private static func connectivityVerified(_ o: Observation) -> Bool {
+        let f = o.facts
+        if case .healthy = o.snapshot.astrill {
+            return f.astrillIdentityConfirmed && f.tunnelPublicIPv4ProbeOK && f.noConflictingGateway
+        }
+        return o.snapshot.astrill == .off && f.directPublicIPv4ProbeOK
     }
 
     /// The same evidence as when the policy decided, on the same network, with no restore dropped in between.
@@ -248,13 +258,7 @@ public actor SessionRepairCoordinator {
         let o = await observe()
         if let stop = interruption() { return stop }
         let f = o.facts
-        let astrillOK: Bool
-        if case .healthy = o.snapshot.astrill {
-            astrillOK = f.astrillIdentityConfirmed && f.tunnelPublicIPv4ProbeOK && f.noConflictingGateway
-        } else {
-            astrillOK = o.snapshot.astrill == .off && f.directPublicIPv4ProbeOK
-        }
-        guard epoch == restoreEpoch, astrillOK, o.snapshot.tailscale.isRunning, f.tailscaleIntentOn else {
+        guard epoch == restoreEpoch, Self.connectivityVerified(o), o.snapshot.tailscale.isRunning, f.tailscaleIntentOn else {
             return .reconnectSkipped("needs Tailscale running with its saved intent on, and Astrill verified healthy or off")
         }
         policy.noteReconnect(at: clock())

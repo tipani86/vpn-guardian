@@ -229,6 +229,18 @@ final class GuardedRepairTests: XCTestCase {
         XCTAssertEqual(results, [.observed, .observed, .reconnected])
         XCTAssertEqual(s.count(downKey), 1)
 
+        // The row is gone but the internet went down meanwhile: Tailscale is not stopped during the outage.
+        let outage = FakeSystem(netstat: [withStray])
+        let clock3 = Locked(0.0)
+        let c3 = SessionRepairCoordinator(requestRouteRepair: { .repaired }, requestPrefixRepair: {
+            outage.set(netstatKey, [ok(noTailscaleRoute)])
+            outage.set(curlKey, [ProcessOutput(status: 7, stdout: Data())])
+            return .repaired
+        }, run: outage.run, interfaces: { baseInterfaces }, clock: { clock3.value })
+        let offline = await checks(c3, clock3, at: [0, 10, 20])
+        XCTAssertEqual(offline, [.observed, .observed, .prefixReclaimed(reconnected: false)])
+        XCTAssertEqual(outage.count(downKey) + outage.count(upKey), 0)
+
         // A busy or rate-limited helper does not lead to a down/up that cannot remove the row.
         for reply in [HelperReply.busy, .rateLimited] {
             let s = FakeSystem(netstat: [withStray])
