@@ -621,9 +621,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         updateButton()
         loop?.cancel()
         Task {
-            await coordinator.setPaused(true)
-            let pendingRestore = await coordinator.hasPendingRestore
-            if coordinator.isReconnecting || pendingRestore {
+            guard await coordinator.prepareForUninstall() else {
                 return abortUninstall("Tailscale is being restored",
                                       "Wait until VPN Guardian has finished restoring Tailscale, then try again. Nothing was removed.")
             }

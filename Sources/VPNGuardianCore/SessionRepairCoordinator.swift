@@ -79,6 +79,14 @@ public actor SessionRepairCoordinator {
         if value { policy.resetStability(); cancelPendingRestore() }
     }
 
+    /// Atomic uninstall gate: unlike an explicit user pause, a refused uninstall must never cancel our restore.
+    /// No suspension between checking the state and pausing, so no new operation can begin in between.
+    public func prepareForUninstall() -> Bool {
+        guard !checking, !isReconnecting, pending == nil else { return false }
+        setPaused(true)
+        return true
+    }
+
     /// Manual stop: forget any pending restore so no further `up` is attempted.
     public func cancelPendingRestore() {
         pending = nil
