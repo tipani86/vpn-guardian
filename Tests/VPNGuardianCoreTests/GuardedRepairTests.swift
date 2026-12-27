@@ -394,4 +394,91 @@ final class GuardedRepairTests: XCTestCase {
         XCTAssertTrue(results.contains(.busy))
         XCTAssertTrue(results.contains(.observed))
     }
+
+    func testManualReconnectRunsGuardedDownUpAndIsRateLimited() async {
+        let s = FakeSystem(netstat: [healthyRoutes])
+        let clock = Locked(0.0)
+        let c = coordinator(s, clock: clock)
+        let first = await c.reconnectNow()
+        XCTAssertEqual(first, .reconnected)
+        XCTAssertEqual(s.count(downKey), 1)
+        XCTAssertEqual(s.count(upKey), 1)
+        XCTAssertLessThan(s.calls.firstIndex(of: curlKey) ?? .max, s.calls.firstIndex(of: downKey) ?? -1)
+        clock.value = SessionRepairCoordinator.manualReconnectInterval - 1
+        let early = await c.reconnectNow()
+        if case .reconnectSkipped = early {} else { XCTFail("not rate limited: \(early)") }
+        XCTAssertEqual(s.count(downKey), 1)
+        clock.value = SessionRepairCoordinator.manualReconnectInterval
+        let later = await c.reconnectNow()
+        XCTAssertEqual(later, .reconnected)
+        XCTAssertEqual(s.count(downKey), 2)
+        XCTAssertEqual(s.count(addKey), 0)
+    }
+
+    func testManualReconnectRefusesUnsafeStateWithoutTouchingTheCLI() async {
+        let cases: [(String, FakeSystem)] = [
+            ("stopped", FakeSystem(netstat: [healthyRoutes], status: [stoppedJSON])),
+            ("intent off", FakeSystem(netstat: [healthyRoutes], prefs: [intentOff])),
+            ("public probe failed", FakeSystem(netstat: [healthyRoutes], curl: timedOut)),
+            ("gateway route missing", FakeSystem(netstat: [missingRoutes])),
+            ("no Astrill process", FakeSystem(netstat: [healthyRoutes], ps: "/sbin/launchd\n")),
+        ]
+        for (name, s) in cases {
+            let result = await coordinator(s, clock: Locked(0.0)).reconnectNow()
+            if case .reconnectSkipped = result {} else { XCTFail("\(name): \(result)") }
+            XCTAssertEqual(s.count(downKey) + s.count(upKey), 0, name)
+        }
+        let idle = FakeSystem(netstat: [healthyRoutes])
+        let paused = coordinator(idle, clock: Locked(0.0))
+        await paused.setPaused(true)
+        let result = await paused.reconnectNow()
+        XCTAssertEqual(result, .paused)
+        XCTAssertEqual(idle.calls, [])
+    }
+
+    func testQuitGuardCoversOnlyTheDownUpWindow() async {
+        let s = FakeSystem(netstat: [healthyRoutes])
+        let box = Locked<SessionRepairCoordinator?>(nil), seen = Locked<[Bool]>([])
+        let system = s.run
+        let run: CommandRunner = { path, arguments, timeout in
+            let key = ([path] + arguments).joined(separator: " ")
+            if [statusKey, downKey, upKey].contains(key) { seen.value.append(box.value?.isReconnecting ?? false) }
+            return await system(path, arguments, timeout)
+        }
+        let c = SessionRepairCoordinator(requestRouteRepair: { .repaired }, run: run, interfaces: { baseInterfaces }, clock: { 0 })
+        box.value = c
+        let result = await c.reconnectNow()
+        XCTAssertEqual(result, .reconnected)
+        XCTAssertEqual(seen.value, [false, true, true]) // status while observing, then down and up
+        XCTAssertFalse(c.isReconnecting)
+    }
+
+    func testRestoreOnlyChecksRetryOurOwnStopButNeverRepair() async {
+        // A manual reconnect whose first `up` fails leaves Tailscale in our own stop.
+        let s = FakeSystem(netstat: [healthyRoutes], status: [runningJSON, stoppedJSON], prefs: [intentOn, intentOff])
+        s.set(upKey, [failed, ok("")])
+        let clock = Locked(0.0)
+        let c = coordinator(s, clock: clock)
+        let manual = await c.reconnectNow()
+        XCTAssertEqual(manual, .reconnectFailed("restore pending"))
+        let pending = await c.hasPendingRestore
+        XCTAssertTrue(pending)
+        var results: [SessionCheckResult] = []
+        for t in [5.0, 10] {
+            clock.value = t
+            results.append(await c.check(repairs: false))
+        }
+        XCTAssertEqual(results, [.observed, .reconnected]) // retry due 10s after the failed up
+        XCTAssertEqual(s.count(upKey), 2)
+        XCTAssertEqual(s.count(downKey), 1)
+
+        let conflict = FakeSystem(netstat: [conflictRoutes]), repairs = Locked(0), clock2 = Locked(0.0)
+        let idle = coordinator(conflict, clock: clock2, repairs: repairs)
+        for t in tenMinutes {
+            clock2.value = t
+            let result = await idle.check(repairs: false)
+            XCTAssertEqual(result, .observed)
+        }
+        XCTAssertEqual(conflict.count(downKey) + repairs.value, 0)
+    }
 }

@@ -21,10 +21,13 @@ public struct Snapshot: Equatable, Sendable {
     public var tailscaleInterface: String?
     public var tailscaleRoute: TailscaleRoute
     public var probe: ProbeResult
+    /// Public HTTPS over IPv4 bound to the Astrill tunnel; nil when there was no tunnel to probe.
+    public var publicIPv4: Bool? = nil
 
     public var overall: Overall {
         if astrill.isProblem || tailscaleRoute.isProblem { return .problem }
         if astrill == .unavailable { return .unavailable }
+        if publicIPv4 == false { return .attention } // routes may look fine while the tunnel carries nothing
         guard case .healthy = astrill, case .running(true, 0, _) = tailscale, case .viaTunnel = tailscaleRoute else {
             return .attention
         }
@@ -43,6 +46,8 @@ public struct Snapshot: Equatable, Sendable {
         Monitoring: \(paused ? "paused" : "active")
         Overall: \(overall.title)
         Astrill routes: \(astrill.summary)
+        Public IPv4 via tunnel: \(publicIPv4Summary)
+        IPv6: not monitored (coverage unverified)
         Tailscale: \(tailscale.summary)
         Tailscale interface: \(tailscaleInterface ?? "not identified")
         Tailscale route: \(tailscaleRoute.summary)
@@ -83,8 +88,15 @@ public enum Snapshotter {
         let netOutput = await netstatRun
         let netstat = netOutput.succeeded ? String(decoding: netOutput.stdout, as: UTF8.self) : nil
         var snapshot = Evaluator.evaluate(netstat: netstat, tailscale: await tailscaleRun, interfaces: Interfaces.ipv4ByName())
+        if let tunnel = snapshot.astrill.tunnel { snapshot.publicIPv4 = await publicIPv4Probe(tunnel: tunnel) }
         snapshot.probe = await probe(probeURL, snapshot)
         return snapshot
+    }
+
+    /// Read-only and independent of repairs: the fixed public HTTPS URL over IPv4, bound to `tunnel`; only the
+    /// status code is read. The same probe gates route repair.
+    public static func publicIPv4Probe(tunnel: String, run: @escaping CommandRunner = GuardedCommands.system) async -> Bool {
+        await AstrillInspector(run: run).publicProbe(tunnel)
     }
 
     static func probe(_ raw: String?, _ snapshot: Snapshot) async -> ProbeResult {
@@ -98,6 +110,16 @@ public enum Snapshotter {
 }
 
 // MARK: - User-facing text (never claims protection; reports observed state only)
+
+extension Snapshot {
+    public var publicIPv4Summary: String {
+        switch publicIPv4 {
+        case nil: return "Not checked (no Astrill tunnel)"
+        case true?: return "Public HTTPS over IPv4 via \(astrill.tunnel ?? "tunnel") reachable"
+        case false?: return "Public HTTPS over IPv4 via \(astrill.tunnel ?? "tunnel") failed"
+        }
+    }
+}
 
 extension AstrillRoutes {
     public var summary: String {

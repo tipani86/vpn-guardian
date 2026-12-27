@@ -91,6 +91,12 @@ public struct RecoveryPolicy: Sendable {
         evidence = nil
     }
 
+    /// A reconnect made outside the policy (the confirmed manual action) still starts the settle window and cooldown.
+    public mutating func noteReconnect(at now: Double) {
+        lastReconnectAt = now
+        _ = suggest(.reconnectTailscale, at: now)
+    }
+
     /// Whether one snapshot alone still shows the evidence behind `suggestion`: the recheck right before acting.
     public static func supports(_ suggestion: RecoverySuggestion, snapshot: Snapshot, facts: SafetyFacts) -> Bool {
         guard !facts.paused else { return false }
