@@ -10,6 +10,7 @@ BEGIN { print "@main enum Runner { static func main() async {" }
 /^final class .*: XCTestCase/ { suite=$3; sub(/:$/, "", suite) }
 /func test/ {
     if (!suite || $0 !~ /^    func test[A-Za-z0-9_]+\(\)( async)? \{/) exit 1
+    print "print(\"" suite "." $2 "\")"
     print ($0 ~ / async / ? "await " : "") suite "()." $2
     count++
 }

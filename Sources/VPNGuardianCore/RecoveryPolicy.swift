@@ -85,6 +85,22 @@ public struct RecoveryPolicy: Sendable {
         }
     }
 
+    /// Forget accumulated evidence (e.g. after a gateway or physical network change). Cooldowns are kept.
+    public mutating func resetStability() {
+        streak = 0
+        evidence = nil
+    }
+
+    /// Whether one snapshot alone still shows the evidence behind `suggestion`: the recheck right before acting.
+    public static func supports(_ suggestion: RecoverySuggestion, snapshot: Snapshot, facts: SafetyFacts) -> Bool {
+        guard !facts.paused else { return false }
+        switch (suggestion, evidence(snapshot, facts)) {
+        case (.repairGatewayRoute(let wanted), .gatewayMissing(let tunnel)?): return wanted == tunnel
+        case (.reconnectTailscale, .prefixConflict?): return true
+        default: return false
+        }
+    }
+
     private mutating func suggest(_ suggestion: RecoverySuggestion, at now: Double) -> RecoverySuggestion {
         lastSuggestionAt = now
         streak = 0
