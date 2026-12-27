@@ -47,6 +47,8 @@ public enum RouteRepairOutcome: Equatable, Sendable {
     case refused(String)
     /// The add was attempted but the healthy route could not be verified afterwards.
     case failed(String)
+    /// The privileged helper could not be reached, so nothing was sent and nothing was changed.
+    case unavailable(String)
 }
 
 enum AstrillInspection {
