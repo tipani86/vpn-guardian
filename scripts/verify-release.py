@@ -69,6 +69,8 @@ def main():
         component = work / "pkg/VPN-Guardian-component.pkg"
         payload = component / "Payload"
         app = payload / "Applications/VPN Guardian.app"
+        require((app / "Contents/Resources/LICENSE").read_bytes() == (REPO / "LICENSE").read_bytes(),
+                "full app license differs from source")
         helper = payload / "Library/PrivilegedHelperTools/local.vpnguardian.helper"
         maintenance = helper.with_name("local.vpnguardian.maintenance")
         require(maintenance.read_bytes() == (REPO / "packaging/maintenance" / maintenance.name).read_bytes(),
@@ -99,10 +101,15 @@ def main():
         require(pi.attrib["identifier"] == "local.vpnguardian.pkg" and pi.attrib["version"] == version,
                 "package receipt metadata mismatch")
         distribution = ET.parse(work / "pkg/Distribution").getroot()
+        require(distribution.find("license").attrib["file"] == "License.txt", "installer license missing")
+        require((work / "pkg/Resources/License.txt").read_bytes() == (REPO / "LICENSE").read_bytes(),
+                "installer license differs from source")
         require(distribution.find("options").attrib["hostArchitectures"] == architecture,
                 "distribution architecture mismatch")
         run("ditto", "-x", "-k", str(OUT / zipname), str(work / "zip"))
         monitor = work / "zip/VPN Guardian.app"
+        require((monitor / "Contents/Resources/LICENSE").read_bytes() == (REPO / "LICENSE").read_bytes(),
+                "monitor app license differs from source")
         mi = plistlib.loads((monitor / "Contents/Info.plist").read_bytes())
         require(mi["CFBundleIdentifier"] == "local.vpnguardian.monitor" and mi["GuardianMonitorOnly"] is True,
                 "ZIP is not the monitor-only edition")

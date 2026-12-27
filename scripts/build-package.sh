@@ -94,11 +94,13 @@ pkgbuild --root "$R" --component-plist "$WORK/component.plist" --scripts "$WORK/
     "$WORK/pkgs/VPN-Guardian-component.pkg"
 
 cp packaging/resources/Welcome.txt packaging/resources/Conclusion.txt "$WORK/resources/"
+cp LICENSE "$WORK/resources/License.txt"
 cat > "$WORK/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>VPN Guardian $VERSION</title>
     <welcome file="Welcome.txt" mime-type="text/plain"/>
+    <license file="License.txt" mime-type="text/plain"/>
     <conclusion file="Conclusion.txt" mime-type="text/plain"/>
     <options customize="never" hostArchitectures="$ARCH"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
