@@ -17,7 +17,7 @@ extension SessionCheckResult {
     /// A repair or reconnect command ran, so the state may have changed and needs verifying.
     public var acted: Bool {
         switch self {
-        case .routeRepair, .reconnected, .reconnectFailed: return true
+        case .routeRepair, .prefixReclaimed, .reconnected, .reconnectFailed: return true
         default: return false
         }
     }
@@ -94,6 +94,9 @@ public enum RepairReport {
         case .routeRepair(.failed(let reason)): return "Route repair not verified: \(reason)"
         case .routeRepair(.unavailable):
             return "Route repair unavailable: the optional privileged helper is not installed or not reachable"
+        case .prefixReclaimed(let reconnected):
+            let done = "Removed the stray physical 100.64/10 route" + (reconnected ? " and reconnected Tailscale" : "")
+            return done + (tailscaleOK ? "; Tailscale route verified" : ", but the Tailscale route is not verified yet")
         case .reconnected:
             return tailscaleOK ? "Tailscale reconnected and its route verified" : "Tailscale reconnect ran, but its route is not verified yet"
         case .reconnectFailed("restore pending"):

@@ -69,6 +69,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private var onboardingOpen = false
     /// Last maintenance utility reply this session; memory only.
     private var binding: MaintenanceContract.Reply?
+    /// A newer release found this session; memory only.
+    private var available: (version: String, page: URL)?
+    private var checkingUpdates = false
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .none
@@ -82,7 +85,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         defaults = live ? .standard : nil
         // Monitor-only never calls the coordinator; it also gets the inert one, so nothing could reach a command.
         coordinator = live && !monitorOnly
-            ? SessionRepairCoordinator(requestRouteRepair: { await PrivilegedRepairClient().repair() })
+            ? SessionRepairCoordinator(requestRouteRepair: { await PrivilegedRepairClient().repair() },
+                                       requestPrefixRepair: { await PrivilegedRepairClient().reclaimTailscalePrefix() })
             : SessionRepairCoordinator(requestRouteRepair: { .unavailable("smoke test") },
                                        run: { _, _, _ in ProcessOutput(status: -1, stdout: Data(), launchFailed: true) },
                                        interfaces: { [:] })
@@ -107,6 +111,11 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
     private var isPaused: Bool { PauseSchedule.isPaused(pausedUntil, at: Date()) }
     private var endpoint: String? { defaults?.string(forKey: PrivateEndpoint.defaultsKey) }
+    private var autoUpdateChecks: Bool {
+        get { defaults?.bool(forKey: UpdateCheck.defaultsKey) ?? false }
+        set { defaults?.set(newValue, forKey: UpdateCheck.defaultsKey) }
+    }
+    private var installedVersion: String? { bundled ? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String : nil }
     private var bundled: Bool { live && Bundle.main.bundleIdentifier != nil }
     private var loginStatus: SMAppService.Status { bundled ? SMAppService.mainApp.status : .notFound }
 
@@ -136,6 +145,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     /// Non-overlapping: waits for whatever operation is in flight instead of starting another.
     private func tick() async -> Double {
         if pausedUntil != nil, !isPaused { resume("Pause ended; monitoring resumed") }
+        let lastUpdateCheck = defaults?.object(forKey: UpdateCheck.lastCheckKey) as? Date ?? .distantPast
+        if autoUpdateChecks, Date().timeIntervalSince(lastUpdateCheck) >= UpdateCheck.interval {
+            Task { await checkForUpdates(manual: false) }
+        }
         if !isPaused { beginOperation("Checking…") { await self.refresh(heal: true) } }
         await current?.value
         if onboardingDue { // after the first check, so it shows observed state; its own task keeps the loop running
@@ -210,7 +223,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         switch notice.record(failing: s.isFailing, healthy: s.isHealthy, now: ProcessInfo.processInfo.systemUptime) {
         case .failure?:
             let guidance: String
-            if s.publicIPv4 == false || s.astrill.tunnel == nil {
+            if s.astrill == .off {
+                guidance = "Astrill is off and Tailscale is not verified healthy. Check Tailscale, or reconnect it."
+            } else if s.publicIPv4 == false || s.astrill.tunnel == nil {
                 guidance = "Public tunnel unavailable. If Astrill is stuck, reconnect it and choose Check Now."
             } else if s.astrill.isProblem {
                 guidance = monitorOnly ? "The gateway route is missing. This monitor-only edition does not repair it."
@@ -270,6 +285,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(info(stateTitle, font: .boldSystemFont(ofSize: NSFont.systemFontSize)))
+        if let update = available {
+            menu.addItem(action("VPN Guardian \(update.version) is available: Open Release Page…", #selector(openReleasePage)))
+        }
         if monitorOnly { menu.addItem(info(Self.monitorLabel, color: .secondaryLabelColor)) }
         let last = snapshot.map { "Last check: \(time($0.date))" } ?? "Last check: not yet"
         menu.addItem(info(last + (activity.map { " · \($0.lowercased())" } ?? ""), color: .secondaryLabelColor))
@@ -333,6 +351,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         if !monitorOnly {
             menu.addItem(action("Tailscale Route Binding…", #selector(routeBinding), enabled: live && MaintenanceContract.installed))
         }
+        menu.addItem(action("Check for Updates…", #selector(checkUpdatesNow), enabled: installedVersion != nil && !checkingUpdates))
+        let autoUpdates = action("Check for Updates Automatically", #selector(toggleAutoUpdateChecks), enabled: installedVersion != nil)
+        autoUpdates.state = autoUpdateChecks ? .on : .off
+        menu.addItem(autoUpdates)
         menu.addItem(action("Welcome & Setup…", #selector(openOnboarding), enabled: !onboardingOpen))
         if !monitorOnly { menu.addItem(action("Uninstall VPN Guardian…", #selector(uninstall), enabled: idle && canUninstall)) }
 
@@ -367,8 +389,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     private var canReconnect: Bool {
-        guard let s = snapshot, case .healthy = s.astrill else { return false }
-        return s.tailscale.isRunning
+        guard let s = snapshot else { return false }
+        if case .healthy = s.astrill { return s.tailscale.isRunning }
+        return s.astrill == .off && s.tailscale.isRunning
     }
 
     // MARK: Actions
@@ -383,8 +406,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     @objc private func repairNow() {
         guard !monitorOnly, confirm("Repair now?", """
             VPN Guardian takes up to \(Self.repairChecks) guarded checks about 15 seconds apart. It acts only on stable, \
-            corroborated evidence: it asks the installed helper to re-add a missing Astrill gateway host route, or \
-            reconnects Tailscale. Cooldowns still apply, and the result is verified before it is reported.
+            corroborated evidence: it asks the installed helper to re-add a missing Astrill gateway host route or to \
+            remove a stray static 100.64/10 route via your router, or reconnects Tailscale. Cooldowns still apply, and \
+            the result is verified before it is reported.
             """, "Repair") else { return }
         beginOperation("Repairing…") {
             self.log("Repair Now started")
@@ -404,8 +428,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     @objc private func reconnectTailscale() {
         guard !monitorOnly, confirm("Reconnect Tailscale?", """
             VPN Guardian runs “tailscale down”, then “tailscale up”; tailnet connections drop for a few seconds. \
-            It proceeds only if Tailscale is running with its saved intent on and Astrill is verified healthy, and at \
-            most once every 2 minutes.
+            It proceeds only if Tailscale is running with its saved intent on and Astrill is either verified healthy or \
+            off with the internet reachable directly, and at most once every 2 minutes.
             """, "Reconnect") else { return }
         beginOperation("Reconnecting Tailscale…") {
             self.log("Reconnect Tailscale requested")
@@ -425,9 +449,11 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         }
         guard confirm("Turn on automatic self-healing?", """
             While routes look unhealthy, VPN Guardian checks every 15 seconds and, only on stable, corroborated \
-            evidence, asks the optional helper to re-add a missing Astrill gateway host route or reconnects Tailscale \
-            (down, then up). Cooldowns and rate limits apply. It works only while this app is open; pausing or turning \
-            this off stops it.
+            evidence, asks the optional helper to re-add a missing Astrill gateway host route or to remove a stray \
+            static 100.64/10 route via your router that takes Tailscale's range, or reconnects Tailscale (down, then \
+            up). With Astrill off, it also reconnects Tailscale if Tailscale stays offline while the internet is \
+            reachable directly. Cooldowns and rate limits apply. It works only while this app is open; pausing or \
+            turning this off stops it.
             """, "Turn On") else { return }
         autoHeal = true
         log("Automatic self-healing turned on")
@@ -657,6 +683,47 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     // MARK: Onboarding
 
+    // MARK: Updates (read-only: one request to GitHub's API; nothing is downloaded or installed)
+
+    @objc private func checkUpdatesNow() { Task { await checkForUpdates(manual: true) } }
+
+    @objc private func toggleAutoUpdateChecks() {
+        autoUpdateChecks.toggle()
+        log("Automatic update checks turned \(autoUpdateChecks ? "on" : "off")")
+        if autoUpdateChecks { Task { await checkForUpdates(manual: false) } }
+    }
+
+    @objc private func openReleasePage() {
+        if let page = available?.page { NSWorkspace.shared.open(page) }
+    }
+
+    private func checkForUpdates(manual: Bool) async {
+        guard let current = installedVersion, !checkingUpdates else { return }
+        checkingUpdates = true
+        defer { checkingUpdates = false }
+        defaults?.set(Date(), forKey: UpdateCheck.lastCheckKey)
+        switch await UpdateCheck.check(current: current) {
+        case .available(let version, let page):
+            let isNew = available?.version != version
+            available = (version, page)
+            if isNew { log("Update available: \(version)") }
+            if manual, confirm("VPN Guardian \(version) is available", """
+                You have \(current). The release page lists what changed and the files to download. Check them \
+                against SHA256SUMS before you open them, and quit VPN Guardian before you run the installer.
+                """, "Open Release Page") {
+                NSWorkspace.shared.open(page)
+            } else if !manual, isNew, bundled, notificationsOn {
+                post("VPN Guardian \(version) is available", "Choose Open Release Page in the VPN Guardian menu.")
+            }
+        case .upToDate:
+            available = nil
+            if manual { tell("VPN Guardian is up to date", "\(current) is the latest release.") }
+        case .failed(let reason):
+            log("Update check failed: \(reason)")
+            if manual { tell("Could not check for updates", "The check failed: \(reason).") }
+        }
+    }
+
     @objc private func openOnboarding() { Task { await showOnboarding() } }
 
     private static let setupWidth: CGFloat = 420
@@ -802,6 +869,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         c.menuNeedsUpdate(c.menu)
         let titles = Set(c.menu.items.map(\.title))
         let shared = ["Routes look healthy", "Check Now", "Pause Monitoring", "Recent Activity", "Welcome & Setup…",
+                      "Check for Updates…", "Check for Updates Automatically",
                       "IPv6: not monitored (coverage unverified)", "Quit VPN Guardian"]
         let repairs = ["Repair Now…", "Reconnect Tailscale…", "Automatic Self-Healing", "Tailscale Route Binding…",
                        "Uninstall VPN Guardian…"]

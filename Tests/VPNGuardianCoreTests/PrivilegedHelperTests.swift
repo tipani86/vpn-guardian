@@ -110,6 +110,21 @@ final class PrivilegedHelperTests: XCTestCase {
         XCTAssertEqual(runs.value, 2)
     }
 
+    func testPrefixReclaimUsesItsOwnWorkAndSharesTheRateLimit() async {
+        let gateway = Counter(), prefix = Counter(), clock = Clock()
+        let h = RouteRepairHelper(ownerUID: geteuid(), work: { gateway.bump(); return .repaired },
+                                  prefixWork: { prefix.bump(); return .alreadyHealthy }, clock: { clock.now })
+        let listener = serve(h)
+        let reclaimed = await client(listener).reclaimTailscalePrefix()
+        XCTAssertEqual(reclaimed, .alreadyHealthy)
+        let limited = await client(listener).repair()
+        XCTAssertEqual(limited, .refused("helper rate limited"))
+        XCTAssertEqual(prefix.value, 1)
+        XCTAssertEqual(gateway.value, 0)
+        listener.invalidate()
+        withExtendedLifetime(h) {}
+    }
+
     func testClientTimesOutAndResumesExactlyOnce() async {
         let runs = Counter()
         let h = helper(owner: geteuid(), runs: runs, delay: 500_000_000)

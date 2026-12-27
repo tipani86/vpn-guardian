@@ -160,8 +160,25 @@ final class EvaluationTests: XCTestCase {
         XCTAssertEqual(noRoutes.overall, .unavailable)
     }
 
+    func testAstrillOffIsNotAProblemAndTailscaleIsJudgedAlone() {
+        let direct = table(baseRows + ["default 192.168.1.1 UGScg en0"] + tailscaleRows)
+        let off = Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: interfaces)
+        XCTAssertEqual(off.astrill, .off)
+        XCTAssertEqual(off.tailscaleRoute, .viaTunnel(interface: "utun3"))
+        XCTAssertEqual(off.overall, .routesHealthy)
+        XCTAssertFalse(off.isFailing)
+        XCTAssertEqual(off.publicIPv4Summary, "Not checked (Astrill off)")
+
+        let offline = Evaluator.evaluate(netstat: direct, tailscale: .running(online: false, healthCount: 0, ipv4: "100.101.102.103"),
+                                         interfaces: interfaces)
+        XCTAssertEqual(offline.overall, .attention)
+        XCTAssertTrue(offline.isFailing)
+    }
+
     func testMissingAndAmbiguous() {
-        let missing = Evaluator.evaluate(netstat: table(baseRows), tailscale: .missing, interfaces: interfaces)
+        // An Astrill-range tunnel address without split defaults: connected but routes lost.
+        let lingering = interfaces.merging(["utun4": ["198.18.0.2"]]) { $1 }
+        let missing = Evaluator.evaluate(netstat: table(baseRows), tailscale: .missing, interfaces: lingering)
         XCTAssertEqual(missing.astrill, .missing)
         XCTAssertEqual(missing.tailscaleRoute, .notApplicable)
         XCTAssertEqual(missing.overall, .problem)

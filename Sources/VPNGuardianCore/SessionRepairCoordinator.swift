@@ -10,6 +10,8 @@ public enum SessionCheckResult: Equatable, Sendable {
     /// Facts were fed to RecoveryPolicy; no action is due.
     case observed
     case routeRepair(RouteRepairOutcome)
+    /// The helper removed a stray physical 100.64/10 row; `reconnected` when Tailscale then needed down/up.
+    case prefixReclaimed(reconnected: Bool)
     case reconnected
     case reconnectSkipped(String)
     case reconnectFailed(String)
@@ -44,6 +46,7 @@ public actor SessionRepairCoordinator {
 
     private let run: CommandRunner
     private let requestRouteRepair: RouteRepairRequest
+    private let requestPrefixRepair: RouteRepairRequest
     private let readInterfaces: @Sendable () -> [String: [String]]
     private let clock: @Sendable () -> Double
     private var policy = RecoveryPolicy()
@@ -63,12 +66,14 @@ public actor SessionRepairCoordinator {
     public var hasPendingRestore: Bool { pending != nil }
 
     /// `requestRouteRepair` is meant for `PrivilegedRepairClient().repair()`, which reaches the root helper's
-    /// no-argument `GatewayRouteRepair.repair()`.
+    /// no-argument `GatewayRouteRepair.repair()`; `requestPrefixRepair` for `.reclaimTailscalePrefix()`.
     public init(requestRouteRepair: @escaping RouteRepairRequest,
+                requestPrefixRepair: @escaping RouteRepairRequest = { .unavailable("not configured") },
                 run: @escaping CommandRunner = GuardedCommands.system,
                 interfaces: @escaping @Sendable () -> [String: [String]] = { Interfaces.ipv4ByName() },
                 clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.requestRouteRepair = requestRouteRepair
+        self.requestPrefixRepair = requestPrefixRepair
         self.run = run
         self.readInterfaces = interfaces
         self.clock = clock
@@ -137,6 +142,9 @@ public actor SessionRepairCoordinator {
             facts.astrillIdentityConfirmed = true
             facts.noConflictingGateway = true
             if facts.tailscaleIntentOn { facts.tunnelPublicIPv4ProbeOK = await inspector.publicProbe(target.tunnel) }
+        } else if facts.tailscaleIntentOn, snapshot.astrill == .off || snapshot.astrill == .missing,
+                  let physical = Self.physicalDefault(routes) {
+            facts.directPublicIPv4ProbeOK = await inspector.directProbe(physical)
         }
         if let ts = snapshot.tailscaleInterface {
             facts.fullPrefixConflict = routes.contains { !$0.isScoped && $0.cidr == .tailscaleCGNAT && $0.netif != ts }
@@ -145,6 +153,13 @@ public actor SessionRepairCoordinator {
             .map { "\($0.gateway)@\($0.netif)=\((interfaces[$0.netif] ?? []).sorted())" }.sorted()
         let astrillKey = a.check.target.map { "\($0.gateway)@\($0.tunnel)" } ?? "-"
         return Observation(snapshot: snapshot, facts: facts, network: ([astrillKey] + physical).joined(separator: "|"), intent: intent)
+    }
+
+    /// The one unscoped default route's interface, when it is not a tunnel (an exit node, for example, is not physical).
+    static func physicalDefault(_ routes: [Route]) -> String? {
+        let defaults = routes.filter { !$0.isScoped && $0.destination == "default" }
+        guard defaults.count == 1, let iface = defaults.first?.netif, !isTunnel(iface) else { return nil }
+        return iface
     }
 
     private struct Prefs: Decodable {
@@ -169,12 +184,26 @@ public actor SessionRepairCoordinator {
               RecoveryPolicy.supports(.reconnectTailscale, snapshot: fresh.snapshot, facts: fresh.facts) else {
             return .reconnectSkipped("conditions changed before disconnect")
         }
+        // A static row via the physical gateway survives down/up, so have the helper remove just that row first.
+        // Refused or unavailable falls back to the plain reconnect (e.g. a hotspot's on-link /10).
+        if case .physicalConflict = fresh.snapshot.tailscaleRoute, fresh.facts.fullPrefixConflict,
+           await requestPrefixRepair() == .repaired {
+            let after = await observe()
+            if case .viaTunnel = after.snapshot.tailscaleRoute { return .prefixReclaimed(reconnected: false) }
+            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on.
+            guard interruption() == nil, epoch == restoreEpoch, after.network == decided.network,
+                  after.snapshot.tailscale.isRunning, after.facts.tailscaleIntentOn else {
+                return .prefixReclaimed(reconnected: false)
+            }
+            let result = await disconnectAndRestore(network: decided.network, epoch: epoch)
+            return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
+        }
         return await disconnectAndRestore(network: decided.network, epoch: epoch)
     }
 
     /// The confirmed manual reconnect: the same guarded down/up, gated on one fresh observation (Tailscale running
-    /// with saved intent on, Astrill identified, its host route healthy and the tunnel's public probe passing)
-    /// instead of conflict evidence. Shares the rate limit and RecoveryPolicy's cooldown with automatic reconnects.
+    /// with saved intent on, and either Astrill identified, its host route healthy and the tunnel's public probe
+    /// passing, or Astrill off and the direct public probe passing) instead of conflict evidence. Shares the rate limit and RecoveryPolicy's cooldown with automatic reconnects.
     public func reconnectNow() async -> SessionCheckResult {
         guard geteuid() != 0 else { return .notUserSession }
         guard !checking else { return .busy }
@@ -189,9 +218,14 @@ public actor SessionRepairCoordinator {
         let o = await observe()
         if let stop = interruption() { return stop }
         let f = o.facts
-        guard epoch == restoreEpoch, case .healthy = o.snapshot.astrill, o.snapshot.tailscale.isRunning,
-              f.tailscaleIntentOn, f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else {
-            return .reconnectSkipped("needs Tailscale running with its saved intent on and Astrill verified healthy")
+        let astrillOK: Bool
+        if case .healthy = o.snapshot.astrill {
+            astrillOK = f.astrillIdentityConfirmed && f.tunnelPublicIPv4ProbeOK && f.noConflictingGateway
+        } else {
+            astrillOK = o.snapshot.astrill == .off && f.directPublicIPv4ProbeOK
+        }
+        guard epoch == restoreEpoch, astrillOK, o.snapshot.tailscale.isRunning, f.tailscaleIntentOn else {
+            return .reconnectSkipped("needs Tailscale running with its saved intent on, and Astrill verified healthy or off")
         }
         policy.noteReconnect(at: clock())
         return await disconnectAndRestore(network: o.network, epoch: epoch)

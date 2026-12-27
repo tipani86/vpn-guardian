@@ -14,16 +14,19 @@ public struct SafetyFacts: Equatable, Sendable {
     public var tailscaleIntentOn: Bool
     /// The user paused monitoring.
     public var paused: Bool
+    /// Astrill provides no split default and a public IPv4 probe bound to the physical default interface succeeded.
+    public var directPublicIPv4ProbeOK: Bool
 
     public init(astrillIdentityConfirmed: Bool = false, tunnelPublicIPv4ProbeOK: Bool = false,
                 noConflictingGateway: Bool = false, fullPrefixConflict: Bool = false,
-                tailscaleIntentOn: Bool = false, paused: Bool = false) {
+                tailscaleIntentOn: Bool = false, paused: Bool = false, directPublicIPv4ProbeOK: Bool = false) {
         self.astrillIdentityConfirmed = astrillIdentityConfirmed
         self.tunnelPublicIPv4ProbeOK = tunnelPublicIPv4ProbeOK
         self.noConflictingGateway = noConflictingGateway
         self.fullPrefixConflict = fullPrefixConflict
         self.tailscaleIntentOn = tailscaleIntentOn
         self.paused = paused
+        self.directPublicIPv4ProbeOK = directPublicIPv4ProbeOK
     }
 }
 
@@ -47,6 +50,8 @@ public struct RecoveryPolicy: Sendable {
     private enum Evidence: Equatable {
         case gatewayMissing(tunnel: String)
         case prefixConflict(holder: String, tailscale: String, astrill: String)
+        /// Astrill off, the internet reachable directly, yet Tailscale stays offline (e.g. still bound to the gone tunnel).
+        case tailscaleOffline(tailscale: String)
     }
 
     private var lastObservedAt = -Double.infinity
@@ -78,7 +83,7 @@ public struct RecoveryPolicy: Sendable {
             guard streak >= Self.routeChecks, now - lastRouteAt >= Self.routeCooldown else { return nil }
             lastRouteAt = now
             return suggest(.repairGatewayRoute(tunnel: tunnel), at: now)
-        case .prefixConflict:
+        case .prefixConflict, .tailscaleOffline:
             guard streak >= Self.reconnectChecks, now - lastReconnectAt >= Self.reconnectCooldown else { return nil }
             lastReconnectAt = now
             return suggest(.reconnectTailscale, at: now)
@@ -102,7 +107,7 @@ public struct RecoveryPolicy: Sendable {
         guard !facts.paused else { return false }
         switch (suggestion, evidence(snapshot, facts)) {
         case (.repairGatewayRoute(let wanted), .gatewayMissing(let tunnel)?): return wanted == tunnel
-        case (.reconnectTailscale, .prefixConflict?): return true
+        case (.reconnectTailscale, .prefixConflict?), (.reconnectTailscale, .tailscaleOffline?): return true
         default: return false
         }
     }
@@ -115,9 +120,9 @@ public struct RecoveryPolicy: Sendable {
 
     /// Actionable evidence in one snapshot, or nil. The private HTTPS probe is deliberately ignored.
     private static func evidence(_ s: Snapshot, _ f: SafetyFacts) -> Evidence? {
-        guard f.tailscaleIntentOn, f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else {
-            return nil
-        }
+        guard f.tailscaleIntentOn else { return nil }
+        if s.astrill == .off || s.astrill == .missing { return direct(s, f) }
+        guard f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else { return nil }
         switch (s.astrill, s.tailscale, s.tailscaleRoute) {
         case (_, _, .unknownInterface), (_, _, .unavailable):
             return nil
@@ -130,6 +135,20 @@ public struct RecoveryPolicy: Sendable {
             guard f.fullPrefixConflict, let ts = s.tailscaleInterface, isTunnel(ts),
                   ts != holder, ts != tunnel, holder != "lo0" else { return nil }
             return .prefixConflict(holder: holder, tailscale: ts, astrill: tunnel)
+        default:
+            return nil
+        }
+    }
+
+    /// No Astrill split default: only Tailscale's own state matters, gated on the internet being reachable directly.
+    private static func direct(_ s: Snapshot, _ f: SafetyFacts) -> Evidence? {
+        guard f.directPublicIPv4ProbeOK, let ts = s.tailscaleInterface, isTunnel(ts) else { return nil }
+        switch (s.tailscale, s.tailscaleRoute) {
+        case (.running(online: false, _, _), .viaTunnel(let iface)) where iface == ts:
+            return .tailscaleOffline(tailscale: ts)
+        case (.running, .physicalConflict(let holder)), (.running, .mismatch(let holder, _)):
+            guard f.fullPrefixConflict, ts != holder, holder != "lo0" else { return nil }
+            return .prefixConflict(holder: holder, tailscale: ts, astrill: "off")
         default:
             return nil
         }

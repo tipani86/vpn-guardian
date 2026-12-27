@@ -143,7 +143,17 @@ struct AstrillInspector: Sendable {
     /// Public IPv4 HTTPS (TLS-validated) bound to the tunnel.
     func publicProbe(_ tunnel: String) async -> Bool {
         guard isTunnel(tunnel) else { return false }
-        let out = await run(GuardedCommands.curl, Self.probeArguments(tunnel), 10)
+        return await probe(tunnel)
+    }
+
+    /// The same probe bound to the physical default interface, for when Astrill is off.
+    func directProbe(_ interface: String) async -> Bool {
+        guard !isTunnel(interface), interface != "lo0", !interface.isEmpty, interface.allSatisfy(\.isASCII) else { return false }
+        return await probe(interface)
+    }
+
+    private func probe(_ interface: String) async -> Bool {
+        let out = await run(GuardedCommands.curl, Self.probeArguments(interface), 10)
         guard out.succeeded, let code = Int(String(decoding: out.stdout, as: UTF8.self)) else { return false }
         return (200..<300).contains(code)
     }

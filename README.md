@@ -4,17 +4,17 @@ VPN Guardian is a native AppKit menu bar app for macOS 13 or later. It runs alon
 
 It reports routing state. It is not a VPN, a kill switch or leak protection, and it guarantees nothing.
 
-## Download (v1.0.0)
+## Download (v1.0.1)
 
-Release page: https://github.com/tipani86/vpn-guardian/releases/tag/v1.0.0
+Release page: https://github.com/tipani86/vpn-guardian/releases/tag/v1.0.1
 
 | Asset | What it is |
 | --- | --- |
-| `VPN-Guardian-1.0.0.pkg` | Installer: the app, the optional route helper and the maintenance utility |
-| `VPN-Guardian-1.0.0.zip` | The app alone, as a **monitor-only** edition |
+| `VPN-Guardian-1.0.1.pkg` | Installer: the app, the optional route helper and the maintenance utility |
+| `VPN-Guardian-1.0.1.zip` | The app alone, as a **monitor-only** edition |
 | `SHA256SUMS` | SHA-256 checksums for both files |
 
-**The v1.0.0 release files are Intel (x86_64) only, not universal.** On Apple Silicon, build from source on that Mac (see [Build and test](#build-and-test)). The build script only builds for the Mac it runs on.
+**The release files are built for one architecture (the build Mac's), not universal; v1.0.0 was Intel (x86_64) only.** On Apple Silicon, build from source on that Mac (see [Build and test](#build-and-test)). The build script only builds for the Mac it runs on.
 
 Check the downloads before you open them. Run this in the folder that holds the release files:
 
@@ -70,12 +70,14 @@ For every request, `curl` ignores `~/.curlrc` and proxies, follows no redirects 
 
 Manual repairs ask for confirmation. Automatic repairs require explicitly enabling self-healing first; they do not prompt for each subsequent repair:
 
-- **Repair Now… / Automatic Self-Healing.** VPN Guardian acts only on stable, corroborated evidence, and cooldowns apply. While routes look unhealthy it checks every 15 seconds. It can do two things:
-  - ask the root helper to re-add a missing Astrill gateway host route. The helper only adds that one route, and never deletes or replaces any route.
+- **Repair Now… / Automatic Self-Healing.** VPN Guardian acts only on stable, corroborated evidence, and cooldowns apply. While routes look unhealthy it checks every 15 seconds. It can do three things:
+  - ask the root helper to re-add a missing Astrill gateway host route. The helper adds only that one route.
+  - ask the root helper to remove a **stray static `100.64/10` route via your router** (for example a VPN's "bypass local networks" exclusion) that takes Tailscale's whole range onto the physical interface. The helper deletes only that exact row: an unscoped, static `100.64/10` whose gateway and interface are the unique physical default route's, while exactly one tunnel interface (Tailscale's) has a `100.64/10` address and no physical interface does. Anything else, such as a hotspot's on-link `/10`, an ISP carrier-grade NAT address on your LAN, or smaller routes inside the range, is refused. If Tailscale does not put its own route back by itself, VPN Guardian then reconnects Tailscale once.
   - reconnect Tailscale by running `tailscale down` and then `tailscale up`.
 
-  The result is checked again before it is reported.
-- **Reconnect Tailscale…** runs `tailscale down` and then `tailscale up`. It runs only while Astrill looks healthy, and at most once every 2 minutes.
+  The helper never touches Astrill's or Tailscale's own routes or settings. The result is checked again before it is reported.
+- **When Astrill is off** (no split-default routes and no tunnel address in Astrill's range), the status reflects Tailscale alone instead of reporting a route problem. Self-healing then reconnects Tailscale if it stays offline, or if a physical interface holds the whole `100.64/10`, but only after a public HTTPS check bound to the physical default interface succeeds, so a network outage never triggers it.
+- **Reconnect Tailscale…** runs `tailscale down` and then `tailscale up`. It runs only while Astrill looks healthy, or is off with the internet reachable directly, and at most once every 2 minutes.
 - **Tailscale Route Binding…**: see [below](#tailscale-route-binding).
 
 VPN Guardian never controls Astrill. **Open Astrill** only opens the Astrill app.
@@ -95,8 +97,9 @@ The optional choices are launch at login, notifications on continued failure, au
 
 ## Privacy, permissions and network
 
-- **No telemetry.** The source contains no analytics, crash reporting or update checks. The app makes network requests only for the two HTTPS checks above.
-- **Commands it runs:** read-only `netstat`, `ifconfig`, `ps`, `route -n get`, `dscacheutil`, `scutil --dns`, `curl` and `tailscale status --json`. If you turn on the optional actions, it can also run `tailscale down`/`up` and send route repair requests to the helper.
+- **No telemetry.** The source contains no analytics or crash reporting. The app makes network requests only for the HTTPS checks above (with Astrill off, the public check is bound to the physical interface instead) and for update checks.
+- **Update checks.** **Check for Updates…** reads the latest release's tag from `https://api.github.com/repos/tipani86/vpn-guardian/releases/latest`; GitHub sees your IP address. **Check for Updates Automatically** (off by default) does the same at most once a day. If a newer version exists, the menu offers **Open Release Page**. VPN Guardian never downloads or installs anything: check the files against `SHA256SUMS`, quit VPN Guardian, then run the installer yourself.
+- **Commands it runs:** read-only `netstat`, `ifconfig`, `ps`, `route -n get`, `dscacheutil`, `scutil --dns`, `curl` and `tailscale status --json`. If you turn on the optional actions, it can also run `tailscale down`/`up` and send route repair requests to the helper, which runs only `route -n add -host …` or `route -n delete -net 100.64.0.0/10 <router>`.
 - **Private URL.** URLs that contain a user name, password, query string or fragment are rejected. Don't put credentials or secrets in the URL. The URL is stored in the app's preferences.
 - **Diagnostics.** **Copy Diagnostic Summary** leaves out addresses, hostnames, URLs and raw command output. The Recent Activity list is kept in memory only.
 - **Permissions:**
@@ -213,9 +216,9 @@ python3 scripts/verify-release.py  # inspect assets without installing or runnin
 
 Neither argument notarizes anything. `scripts/build-app.sh` builds just the app into `dist/candidate/`. `"/Applications/VPN Guardian.app/Contents/MacOS/VPNGuardian" --check` prints the sanitized summary once and exits.
 
-## Testing status for v1.0.0
+## Testing status
 
-No live installer or uninstaller run was part of this release's checks. Neither the package's preinstall and postinstall scripts nor the uninstall commands have been run on a real system.
+No live installer or uninstaller run was part of the release checks for v1.0.0 or v1.0.1. The helper's new `100.64/10` removal is covered by fixture tests and a read-only check against one real routing table; the delete itself has not been run on a real system. Neither the package's preinstall and postinstall scripts nor the uninstall commands have been run on a real system.
 
 `scripts/test-packaging.py` runs a modified copy of the maintenance utility as a normal user inside a temporary folder:
 

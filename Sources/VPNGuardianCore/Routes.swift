@@ -80,6 +80,8 @@ public enum AstrillRoutes: Equatable, Sendable {
     case missingHostRoute(tunnel: String)
     case mismatchedDefaults
     case missing
+    /// No split-default routes and no interface address in Astrill's range: Astrill is disconnected or quit.
+    case off
     case ambiguous(String)
     case unavailable
 

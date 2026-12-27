@@ -28,7 +28,8 @@ public struct Snapshot: Equatable, Sendable {
         if astrill.isProblem || tailscaleRoute.isProblem { return .problem }
         if astrill == .unavailable { return .unavailable }
         if publicIPv4 == false { return .attention } // routes may look fine while the tunnel carries nothing
-        guard case .healthy = astrill, case .running(true, 0, _) = tailscale, case .viaTunnel = tailscaleRoute else {
+        let astrillOK: Bool = { if case .healthy = astrill { return true }; return astrill == .off }()
+        guard astrillOK, case .running(true, 0, _) = tailscale, case .viaTunnel = tailscaleRoute else {
             return .attention
         }
         switch probe {
@@ -68,6 +69,11 @@ public enum Evaluator {
         }
         let routes = NetstatParser.parse(netstat)
         var astrill = RouteAnalysis.astrill(routes)
+        // A tunnel address still in Astrill's range means it is connected but lost its routes: keep that a problem.
+        if astrill == .missing, !interfaces.values.joined().contains(where: { ipv4Value($0).map {
+            AstrillInspection.observedRange.contains(IPv4CIDR(network: $0, prefix: 32)) } ?? false }) {
+            astrill = .off
+        }
         if let tunnel = astrill.tunnel, tunnel == tsInterface {
             astrill = .ambiguous("split-default routes use the Tailscale interface")
         }
@@ -114,7 +120,7 @@ public enum Snapshotter {
 extension Snapshot {
     public var publicIPv4Summary: String {
         switch publicIPv4 {
-        case nil: return "Not checked (no Astrill tunnel)"
+        case nil: return astrill == .off ? "Not checked (Astrill off)" : "Not checked (no Astrill tunnel)"
         case true?: return "Public HTTPS over IPv4 via \(astrill.tunnel ?? "tunnel") reachable"
         case false?: return "Public HTTPS over IPv4 via \(astrill.tunnel ?? "tunnel") failed"
         }
@@ -128,6 +134,7 @@ extension AstrillRoutes {
         case .missingHostRoute(let t): return "Split default via \(t); gateway host route missing"
         case .mismatchedDefaults: return "0/1 and 128.0/1 routes disagree"
         case .missing: return "No split-default tunnel routes"
+        case .off: return "Astrill off: traffic uses the physical network"
         case .ambiguous(let reason): return "Ambiguous: \(reason)"
         case .unavailable: return "Routing table unavailable"
         }

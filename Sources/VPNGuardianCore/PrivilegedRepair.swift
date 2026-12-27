@@ -1,8 +1,11 @@
 import Foundation
 
-/// The helper's whole XPC surface: one method, no arguments, one integer reply.
+/// The helper's whole XPC surface: two methods, no arguments, one integer reply each.
 @objc public protocol RouteRepairHelperProtocol {
+    /// Re-add the missing Astrill gateway host route (`GatewayRouteRepair`).
     func repair(withReply reply: @escaping (Int) -> Void)
+    /// Delete the one stray static 100.64/10 row via the physical gateway (`TailscalePrefixRepair`).
+    func reclaimTailscalePrefix(withReply reply: @escaping (Int) -> Void)
 }
 
 /// Shared by the root helper and the user-side client. The install scripts repeat these literals.
@@ -47,13 +50,15 @@ public enum HelperReply: Int, Sendable, CaseIterable {
     }
 }
 
-/// Root side: accepts only the install-time owner UID and runs at most one rate-limited repair at a time.
+/// Root side: accepts only the install-time owner UID and runs at most one rate-limited repair at a time, of
+/// either kind (they share the lock and the rate limit).
 /// Accepting a connection does no privileged work.
 public final class RouteRepairHelper: NSObject, NSXPCListenerDelegate, RouteRepairHelperProtocol, @unchecked Sendable {
     public static let minimumInterval: TimeInterval = 30
 
     private let ownerUID: uid_t
     private let work: @Sendable () async -> RouteRepairOutcome
+    private let prefixWork: @Sendable () async -> RouteRepairOutcome
     private let clock: @Sendable () -> Double
     private let lock = NSLock()
     private var inFlight = false
@@ -61,9 +66,11 @@ public final class RouteRepairHelper: NSObject, NSXPCListenerDelegate, RouteRepa
 
     public init(ownerUID: uid_t,
                 work: @escaping @Sendable () async -> RouteRepairOutcome = { await GatewayRouteRepair().repair() },
+                prefixWork: @escaping @Sendable () async -> RouteRepairOutcome = { await TailscalePrefixRepair().repair() },
                 clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.ownerUID = ownerUID
         self.work = work
+        self.prefixWork = prefixWork
         self.clock = clock
     }
 
@@ -76,9 +83,12 @@ public final class RouteRepairHelper: NSObject, NSXPCListenerDelegate, RouteRepa
         return true
     }
 
-    public func repair(withReply reply: @escaping (Int) -> Void) {
+    public func repair(withReply reply: @escaping (Int) -> Void) { perform(work, reply) }
+
+    public func reclaimTailscalePrefix(withReply reply: @escaping (Int) -> Void) { perform(prefixWork, reply) }
+
+    private func perform(_ work: @escaping @Sendable () async -> RouteRepairOutcome, _ reply: @escaping (Int) -> Void) {
         if let rejected = admit() { return reply(rejected.rawValue) }
-        let work = self.work
         Task.detached {
             let outcome = await work()
             self.lock.withLock { self.inFlight = false }
@@ -98,7 +108,8 @@ public final class RouteRepairHelper: NSObject, NSXPCListenerDelegate, RouteRepa
 }
 
 /// User side. Resumes exactly once: reply, error, interruption, invalidation or the hard timeout, whichever is first.
-/// Wire it as `SessionRepairCoordinator(requestRouteRepair: { await PrivilegedRepairClient().repair() })`.
+/// Wire it as `SessionRepairCoordinator(requestRouteRepair: { await PrivilegedRepairClient().repair() },
+/// requestPrefixRepair: { await PrivilegedRepairClient().reclaimTailscalePrefix() })`.
 public struct PrivilegedRepairClient: Sendable {
     /// Above the helper's worst case (four inspections, probe and add, each bounded by Subprocess timeouts).
     public static let defaultTimeout: TimeInterval = 150
@@ -117,7 +128,11 @@ public struct PrivilegedRepairClient: Sendable {
         self.connect = connect
     }
 
-    public func repair() async -> RouteRepairOutcome {
+    public func repair() async -> RouteRepairOutcome { await call { $0.repair(withReply: $1) } }
+
+    public func reclaimTailscalePrefix() async -> RouteRepairOutcome { await call { $0.reclaimTailscalePrefix(withReply: $1) } }
+
+    private func call(_ send: @escaping (RouteRepairHelperProtocol, @escaping (Int) -> Void) -> Void) async -> RouteRepairOutcome {
         let timeout = self.timeout, connect = self.connect
         return await withCheckedContinuation { continuation in
             let connection = connect(), once = Once()
@@ -139,7 +154,7 @@ public struct PrivilegedRepairClient: Sendable {
                 finish(.failed("helper timed out; outcome unknown"))
             }
             guard let proxy else { return finish(Self.unreachable) }
-            proxy.repair { code in finish(HelperReply(rawValue: code)?.outcome ?? .failed("unrecognized helper reply")) }
+            send(proxy) { code in finish(HelperReply(rawValue: code)?.outcome ?? .failed("unrecognized helper reply")) }
         }
     }
 }
