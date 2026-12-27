@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the v1.0 candidate: a signed, status-bar-only (LSUIElement) app at "dist/candidate/VPN Guardian.app".
 # Usage: scripts/build-app.sh [codesign-identity]   (default "-": ad hoc)
+# VPNG_APP_OUT=<existing absolute dir> builds there instead (build-package.sh stages privately this way).
 # Never touches "dist/VPN Guardian.app" or any running copy: everything is assembled, signed and smoke-tested
 # in a temporary directory, and only the previous candidate is replaced, and only when it is not running.
 set -euo pipefail
@@ -9,16 +10,24 @@ die() { echo "build-app: $*" >&2; exit 1; }
 [[ $(id -u) != 0 ]] || die "run as your user, not root"
 [[ $# -le 1 ]] || die "usage: $0 [codesign-identity]"
 
-VERSION="1.0.0"
-BUILD="2"
+# VERSION is the single marketing version; CFBundleVersion is derived from it (1.0.0 -> 10000), so it is the
+# same for every build of a release and grows with each release (earlier candidates used build 2).
+VERSION="$(<VERSION)"
+[[ $VERSION =~ ^([0-9]{1,3})\.([0-9]{1,2})\.([0-9]{1,2})$ ]] || die "VERSION must be MAJOR.MINOR.PATCH (minor, patch < 100)"
+BUILD=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
 IDENTITY="${1:--}"
-OUT="dist/candidate"
+OUT="${VPNG_APP_OUT:-dist/candidate}"
+if [[ -n ${VPNG_APP_OUT:-} ]]; then
+    [[ $OUT == /* && -d $OUT && ! -L $OUT ]] || die "VPNG_APP_OUT must be an existing absolute directory"
+fi
 APP="$OUT/VPN Guardian.app"
+if [[ -n ${VPNG_APP_OUT:-} && -e $APP ]]; then die "staging destination must be empty"; fi
 LEGACY="dist/VPN Guardian.app"
 
 [[ $APP != "$LEGACY" ]] || die "refusing to build over the existing app"
 for p in dist "$OUT" "$APP"; do [[ ! -L $p ]] || die "$p is a symlink; refusing"; done
-if pgrep -f "$PWD/$APP/Contents/MacOS/VPNGuardian" >/dev/null; then
+[[ $APP == /* ]] && ABS="$APP" || ABS="$PWD/$APP"
+if pgrep -f "$ABS/Contents/MacOS/VPNGuardian" >/dev/null; then
     die "the candidate is running; quit it first (the existing app is never touched)"
 fi
 

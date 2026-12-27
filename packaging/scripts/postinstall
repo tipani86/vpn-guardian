@@ -1,0 +1,121 @@
+#!/bin/bash
+# VPN Guardian package postinstall: forces root:wheel on the payload, verifies it is what was packaged, then
+# registers the on-demand helper (or keeps an existing registration and its authorized UID).
+# Self-contained root script: reads no repo files and sources nothing; build-package.sh fills in @...@ values.
+# Never launches the app or touches DNS, Tailscale, network, login items or preferences.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# BEGIN COMMON: identical in preinstall and postinstall (build-package.sh refuses to build otherwise)
+NEW_BUILD=@BUILD@
+HELPER_SHA=@HELPER_SHA256@
+LABEL=local.vpnguardian.helper # = HelperContract.label
+APP="/Applications/VPN Guardian.app"
+BIN=/Library/PrivilegedHelperTools/$LABEL
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+die() { echo "VPN Guardian ${0##*/}: $*" >&2; exit 1; }
+[[ $NEW_BUILD =~ ^[0-9]{1,9}$ && $HELPER_SHA =~ ^[0-9a-f]{64}$ ]] || die "not built by scripts/build-package.sh"
+[[ $(id -u) == 0 ]] || die "runs only as root inside macOS Installer"
+[[ $# -ge 3 && $2 == / && $3 == / ]] || die "installs only to the startup volume"
+present() { [[ -e $1 || -L $1 ]]; }
+ROOTDEV=$(stat -f %d /Library)
+local_path() { [[ $(stat -f %d "$1") == "$ROOTDEV" ]]; }
+protected() { # real local directory, root-owned, not group/other writable
+    [[ -d $1 && ! -L $1 && $(stat -f %u "$1") == 0 ]] && (( (8#$(stat -f %Lp "$1") & 8#022) == 0 )) && local_path "$1"
+}
+protected /private/var/db || die "untrusted state directory"
+UID_FILE=/private/var/db/$LABEL.console-uid
+nonroot_uid() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 < 2147483648 )); }
+console_uid() { # the user at the Mac's screen: never sudo's caller, root/loginwindow or Setup Assistant (< 501)
+    local u
+    u=$(stat -f %u /dev/console) && nonroot_uid "$u" && (( u >= 501 )) && id -un "$u" >/dev/null 2>&1 && echo "$u"
+}
+running() { pgrep -x VPNGuardian >/dev/null; }
+no_links() { [[ -z $(find "$1" -type l) ]]; }
+app_build() { # CFBundleVersion of $APP; fails unless it is a real, local, symlink-free VPN Guardian bundle
+    local info="$APP/Contents/Info.plist"
+    [[ -d $APP && ! -L $APP && -f $info ]] && local_path "$APP" && no_links "$APP" &&
+        [[ $(plutil -extract CFBundleIdentifier raw -o - "$info" 2>/dev/null) == local.vpnguardian ]] &&
+        plutil -extract CFBundleVersion raw -o - "$info"
+}
+ours_bin() { # a single-link, root-owned local file signed with the helper's identifier
+    [[ -f $BIN && ! -L $BIN && $(stat -f %u "$BIN") == 0 && $(stat -f %l "$BIN") == 1 ]] && local_path "$BIN" &&
+        codesign --display --verbose=2 "$BIN" 2>&1 | grep -Fx "Identifier=$LABEL" >/dev/null
+}
+plist_uid() { # owner UID from this helper's LaunchDaemon plist; fails unless its job is exactly ours
+    local u
+    [[ -f $PLIST && ! -L $PLIST && $(stat -f %u "$PLIST") == 0 ]] && local_path "$PLIST" &&
+        [[ $(plutil -extract Label raw -o - "$PLIST" 2>/dev/null) == "$LABEL" &&
+           $(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null) == "$BIN" &&
+           $(plutil -extract ProgramArguments.1 raw -o - "$PLIST" 2>/dev/null) == --owner-uid ]] &&
+        ! plutil -extract ProgramArguments.3 raw -o - "$PLIST" >/dev/null 2>&1 &&
+        u=$(plutil -extract ProgramArguments.2 raw -o - "$PLIST" 2>/dev/null) && nonroot_uid "$u" && echo "$u"
+}
+# END COMMON
+
+[[ -f $UID_FILE && ! -L $UID_FILE && $(stat -f %u "$UID_FILE") == 0 ]] || die "preinstall did not run"
+EXPECTED=$(<"$UID_FILE")
+rm -f "$UID_FILE"
+nonroot_uid "$EXPECTED" || die "unreadable preinstall state"
+same_console() { [[ $(console_uid) == "$EXPECTED" ]]; }
+same_console || die "the console user changed during installation; helper not registered"
+! running || die "VPN Guardian started during installation; quit it and install again"
+
+# Payload: force root:wheel and confirm it is exactly what was packaged before registering anything.
+[[ $(app_build) == "$NEW_BUILD" ]] || die "$APP is missing or is not build $NEW_BUILD"
+chown -R root:wheel "$APP"
+chmod -R go-w "$APP"
+codesign --verify --strict "$APP" || die "$APP has no valid code signature"
+protected /Library/PrivilegedHelperTools || die "/Library/PrivilegedHelperTools is not a protected local directory"
+[[ -f $BIN && ! -L $BIN ]] && local_path "$BIN" || die "$BIN is missing"
+chown root:wheel "$BIN"
+chmod 555 "$BIN"
+[[ $(shasum -a 256 "$BIN" | cut -c1-64) == "$HELPER_SHA" ]] || die "$BIN does not match the packaged helper"
+ours_bin && codesign --verify --strict "$BIN" || die "$BIN has no valid VPN Guardian helper signature"
+
+# Registration. Failures undo only what this step placed; the payload itself stays (rollback: later commit).
+STAGE="" PLACED=0 LOADED=0 DONE=0
+cleanup() {
+    if (( ! DONE )); then
+        if (( LOADED )); then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
+        if (( PLACED )); then rm -f "$PLIST" || true; fi
+        echo "VPN Guardian postinstall: helper registration not completed; app and helper files remain" >&2
+    fi
+    if [[ -n $STAGE ]]; then rm -rf "$STAGE" || true; fi
+}
+trap cleanup EXIT
+trap '' INT TERM HUP # bounded steps; failures still clean up via the EXIT trap
+
+if present "$PLIST"; then
+    OWNER=$(plist_uid) || die "$PLIST changed during installation; left untouched"
+    echo "Keeping the existing helper authorization for UID $OWNER."
+else
+    OWNER=$EXPECTED
+    STAGE=$(mktemp -d "/Library/PrivilegedHelperTools/.$LABEL.XXXXXX")
+    # Same job as scripts/helper-install.sh: on demand only (no RunAtLoad or KeepAlive).
+    cat > "$STAGE/plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array><string>$BIN</string><string>--owner-uid</string><string>$OWNER</string></array>
+    <key>MachServices</key><dict><key>$LABEL</key><true/></dict>
+</dict>
+</plist>
+PLIST
+    plutil -lint -s "$STAGE/plist"
+    chown root:wheel "$STAGE/plist"
+    chmod 644 "$STAGE/plist"
+    same_console || die "the console user changed during installation; helper not registered"
+    ln "$STAGE/plist" "$PLIST"; PLACED=1 # ln never replaces an existing path
+fi
+if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$LABEL"
+fi
+launchctl bootstrap system "$PLIST"; LOADED=1
+launchctl print "system/$LABEL" >/dev/null 2>&1 || die "launchd did not register $LABEL"
+DONE=1
+echo "Installed VPN Guardian build $NEW_BUILD; route helper authorized for UID $OWNER (starts only on a repair request)."
