@@ -1,0 +1,302 @@
+#if !CLT_TESTS
+import XCTest
+@testable import VPNGuardianCore
+#else
+import Foundation
+#endif
+
+// Fixtures use benchmarking (198.18/15), private and CGNAT ranges only. No live commands run.
+private let netstatKey = "/usr/sbin/netstat -rn -f inet"
+private let ifconfigKey = "/sbin/ifconfig utun4"
+private let psKey = "/bin/ps -axo comm="
+private let curlKey = ([GuardedCommands.curl] + AstrillInspector.probeArguments("utun4")).joined(separator: " ")
+private let addKey = "/sbin/route -n add -host 198.18.0.1 -interface utun4"
+private let cli = TailscaleStatusParser.cliPath
+private let statusKey = cli + " status --json", prefsKey = cli + " debug prefs", downKey = cli + " down", upKey = cli + " up"
+
+private let runningJSON = #"{"BackendState":"Running","Self":{"Online":true,"TailscaleIPs":["100.101.102.103"]},"Health":[]}"#
+private let stoppedJSON = #"{"BackendState":"Stopped"}"#
+private let intentOn = #"{"WantRunning":true,"LoggedOut":false}"#
+private let intentOff = #"{"WantRunning":false}"#
+private let astrillPS = "/sbin/launchd\n/Applications/Astrill.app/Contents/MacOS/Astrill\n"
+private let timedOut = ProcessOutput(status: -1, stdout: Data(), timedOut: true)
+
+private func ok(_ text: String) -> ProcessOutput { ProcessOutput(status: 0, stdout: Data(text.utf8)) }
+
+private func routes(gateway: String = "198.18.0.1", halfFlags: String = "UGSc", extra: [String] = []) -> String {
+    (["Destination        Gateway            Flags        Netif Expire",
+      "0/1                \(gateway)         \(halfFlags)         utun4",
+      "default            192.168.1.1        UGScg        en0",
+      "100.64/10          utun3              USc          utun3",
+      "128.0/1            \(gateway)         \(halfFlags)         utun4",
+      "192.168.1          link#6             UCS          en0"] + extra).joined(separator: "\n")
+}
+private let healthyHost = "198.18.0.1         utun4              UHSr         utun4"
+private let missingRoutes = routes()
+private let healthyRoutes = routes(extra: [healthyHost])
+private let conflictRoutes = routes(extra: [healthyHost, "100.64/10 utun4 USc utun4"]) // exact /10 taken by Astrill
+
+private func ifconfigText(_ inet: String = "inet 198.18.0.2 --> 198.18.0.2 netmask 0xfffe0000",
+                          flags: String = "8051<UP,POINTOPOINT,RUNNING,MULTICAST>") -> String {
+    "utun4: flags=\(flags) mtu 1500\n\t\(inet)\n"
+}
+
+private final class Locked<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ value: T) { stored = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
+/// Canned outputs per exact command line; the last output of each queue repeats. Unknown commands fail to launch.
+private final class FakeSystem: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queues: [String: [ProcessOutput]]
+    private var log: [String] = []
+    private let delay: UInt64
+
+    init(netstat: [String] = [missingRoutes], ifconfig: String = ifconfigText(), ps: String = astrillPS,
+         curl: ProcessOutput = ok("200"), status: [String] = [runningJSON], prefs: [String] = [intentOn], delay: UInt64 = 0) {
+        queues = [netstatKey: netstat.map(ok), ifconfigKey: [ok(ifconfig)], psKey: [ok(ps)], curlKey: [curl],
+                  addKey: [ok("")], statusKey: status.map(ok), prefsKey: prefs.map(ok), downKey: [ok("")], upKey: [ok("")]]
+        self.delay = delay
+    }
+
+    func set(_ key: String, _ outputs: [ProcessOutput]) { lock.lock(); queues[key] = outputs; lock.unlock() }
+    var calls: [String] { lock.lock(); defer { lock.unlock() }; return log }
+    func count(_ key: String) -> Int { calls.filter { $0 == key }.count }
+
+    var run: CommandRunner {
+        { path, arguments, _ in
+            if self.delay > 0 { try? await Task.sleep(nanoseconds: self.delay) }
+            return self.respond(([path] + arguments).joined(separator: " "))
+        }
+    }
+
+    private func respond(_ key: String) -> ProcessOutput {
+        lock.lock(); defer { lock.unlock() }
+        log.append(key)
+        guard var queue = queues[key], !queue.isEmpty else { return ProcessOutput(status: -1, stdout: Data(), launchFailed: true) }
+        let out = queue.count > 1 ? queue.removeFirst() : queue[0]
+        queues[key] = queue
+        return out
+    }
+}
+
+private let baseInterfaces = ["utun3": ["100.101.102.103"], "utun4": ["198.18.0.2"], "en0": ["192.168.1.20"]]
+
+private func coordinator(_ system: FakeSystem, clock: Locked<Double>,
+                         interfaces: Locked<[String: [String]]> = Locked(baseInterfaces),
+                         repairs: Locked<Int> = Locked(0)) -> SessionRepairCoordinator {
+    SessionRepairCoordinator(requestRouteRepair: { repairs.value += 1; return .repaired },
+                             run: system.run, interfaces: { interfaces.value }, clock: { clock.value })
+}
+
+private func checks(_ c: SessionRepairCoordinator, _ clock: Locked<Double>, at times: [Double]) async -> [SessionCheckResult] {
+    var out: [SessionCheckResult] = []
+    for t in times {
+        clock.value = t
+        out.append(await c.check())
+    }
+    return out
+}
+
+private func runningThenStopped(_ running: Int) -> [String] { Array(repeating: runningJSON, count: running) + [stoppedJSON] }
+private let tenMinutes = Array(stride(from: 0.0, to: 600, by: 10))
+
+final class GuardedRepairTests: XCTestCase {
+    func testRouteRepairAddsOnlyTheMissingHostRouteAndVerifies() async {
+        let s = FakeSystem(netstat: [missingRoutes, missingRoutes, missingRoutes, healthyRoutes])
+        let outcome = await GatewayRouteRepair(run: s.run).repair()
+        XCTAssertEqual(outcome, .repaired)
+        XCTAssertEqual(s.count(addKey), 1)
+        XCTAssertEqual(s.count(netstatKey), 4) // discover, two rechecks, verify
+        let calls = s.calls
+        XCTAssertLessThan(calls.firstIndex(of: curlKey) ?? .max, calls.firstIndex(of: addKey) ?? -1)
+        XCTAssertLessThan(calls.firstIndex(of: addKey) ?? .max, calls.lastIndex(of: netstatKey) ?? -1)
+        XCTAssertFalse(calls.contains { $0.contains(" delete") || $0.contains(" change") || $0.hasPrefix(cli) })
+    }
+
+    func testRouteRepairReportsAlreadyHealthyWithoutMutating() async {
+        let s = FakeSystem(netstat: [healthyRoutes])
+        let outcome = await GatewayRouteRepair(run: s.run).repair()
+        XCTAssertEqual(outcome, .alreadyHealthy)
+        XCTAssertEqual(s.count(addKey) + s.count(curlKey), 0)
+    }
+
+    func testRouteRepairRefusesUnsafeOrUnprovenState() async {
+        let scopedHost = "198.18.0.1         link#22            UHSI         utun4"
+        let cases: [(String, FakeSystem)] = [
+            ("scoped competing host", FakeSystem(netstat: [routes(extra: [scopedHost])])),
+            ("healthy row plus competitor", FakeSystem(netstat: [routes(extra: [healthyHost, scopedHost])])),
+            ("CGNAT gateway", FakeSystem(netstat: [routes(gateway: "100.64.0.1")],
+                                         ifconfig: ifconfigText("inet 100.64.0.2 --> 100.64.0.2 netmask 0xffc00000"))),
+            ("gateway is own address", FakeSystem(ifconfig: ifconfigText("inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffe0000"))),
+            ("off-link gateway", FakeSystem(ifconfig: ifconfigText("inet 198.18.1.2 --> 198.18.1.2 netmask 0xffffff00"))),
+            ("non-contiguous netmask", FakeSystem(ifconfig: ifconfigText("inet 198.18.0.2 --> 198.18.0.2 netmask 0xff00ff00"))),
+            ("decimal netmask", FakeSystem(ifconfig: ifconfigText("inet 198.18.0.2 --> 198.18.0.2 netmask 255.254.0.0"))),
+            ("outside observed range", FakeSystem(netstat: [routes(gateway: "10.8.0.1")],
+                                                  ifconfig: ifconfigText("inet 10.8.0.2 --> 10.8.0.2 netmask 0xffffff00"))),
+            ("non-canonical gateway", FakeSystem(netstat: [routes(gateway: "198.18.0.01")])),
+            ("split defaults not up", FakeSystem(netstat: [routes(halfFlags: "GSc")])),
+            ("interface down", FakeSystem(ifconfig: ifconfigText(flags: "8050<POINTOPOINT,MULTICAST>"))),
+            ("two addresses", FakeSystem(ifconfig: ifconfigText() + "\tinet 198.18.0.3 --> 198.18.0.3 netmask 0xfffe0000\n")),
+            ("no Astrill process", FakeSystem(ps: "/sbin/launchd\n")),
+            ("Astrill lookalike paths", FakeSystem(ps: "/Users/a/Applications/Astrill.app/Contents/MacOS/Astrill\n" +
+                                                   "/Applications/Astrill.app/Contents/MacOS/../../../../tmp/x\n")),
+            ("public probe failed", FakeSystem(curl: ProcessOutput(status: 28, stdout: Data()))),
+            ("public probe HTTP error", FakeSystem(curl: ok("503"))),
+            ("routing table unavailable", FakeSystem(netstat: [])),
+        ]
+        for (name, s) in cases {
+            let outcome = await GatewayRouteRepair(run: s.run).repair()
+            if case .refused = outcome {} else { XCTFail("\(name): \(outcome)") }
+            XCTAssertEqual(s.count(addKey), 0, name)
+        }
+    }
+
+    func testRouteRepairRefusesWhenTheNetworkChangesBeforeMutation() async {
+        let moved = routes(gateway: "198.18.0.3")
+        for netstat in [[missingRoutes, missingRoutes, moved], [missingRoutes, moved], [missingRoutes, missingRoutes, healthyRoutes]] {
+            let s = FakeSystem(netstat: netstat)
+            let outcome = await GatewayRouteRepair(run: s.run).repair()
+            XCTAssertEqual(outcome, .refused("network changed during checks"))
+            XCTAssertEqual(s.count(addKey), 0)
+        }
+    }
+
+    func testRouteRepairReportsFailureWhenTheRouteDoesNotAppear() async {
+        let s = FakeSystem()
+        s.set(addKey, [ProcessOutput(status: 1, stdout: Data())])
+        let outcome = await GatewayRouteRepair(run: s.run).repair()
+        XCTAssertEqual(outcome, .failed("route add failed"))
+        XCTAssertEqual(s.count(addKey), 1)
+    }
+
+    func testSessionReconnectsOnlyAfterStableCorroboratedConflict() async {
+        let s = FakeSystem(netstat: [conflictRoutes], status: runningThenStopped(4))
+        let clock = Locked(0.0)
+        let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20])
+        XCTAssertEqual(results, [.observed, .observed, .reconnected])
+        let calls = s.calls
+        XCTAssertEqual(s.count(downKey), 1)
+        XCTAssertEqual(s.count(upKey), 1)
+        XCTAssertLessThan(calls.firstIndex(of: downKey) ?? .max, calls.firstIndex(of: upKey) ?? -1)
+        XCTAssertEqual(s.count(addKey), 0)
+    }
+
+    func testSessionPauseAndCancellationBlockMutationAndRestartEvidence() async {
+        let s = FakeSystem(netstat: [conflictRoutes], status: runningThenStopped(6))
+        let clock = Locked(0.0)
+        let c = coordinator(s, clock: clock)
+        var results = await checks(c, clock, at: [0, 10])
+        await c.setPaused(true)
+        let before = s.calls.count
+        results += await checks(c, clock, at: [20])
+        XCTAssertEqual(s.calls.count, before) // paused: not even observed
+        await c.setPaused(false)
+        results += await checks(c, clock, at: [30, 40, 50])
+        // Without the reset, the streak from 0 and 10 would have reconnected at 30.
+        XCTAssertEqual(results, [.observed, .observed, .paused, .observed, .observed, .reconnected])
+
+        let idle = FakeSystem(netstat: [conflictRoutes])
+        let fresh = coordinator(idle, clock: clock)
+        let cancelled = await Task { () -> SessionCheckResult in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await fresh.check()
+        }.value
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertEqual(idle.calls, [])
+    }
+
+    func testSessionNeverReconnectsWhenStoppedOrWithoutSavedIntent() async {
+        for s in [FakeSystem(netstat: [conflictRoutes], status: [stoppedJSON]),
+                  FakeSystem(netstat: [conflictRoutes], prefs: [intentOff]),
+                  FakeSystem(netstat: [conflictRoutes], prefs: ["not json"])] {
+            let clock = Locked(0.0)
+            let results = await checks(coordinator(s, clock: clock), clock, at: tenMinutes)
+            XCTAssertTrue(results.allSatisfy { $0 == .observed })
+            XCTAssertEqual(s.count(downKey) + s.count(upKey), 0)
+        }
+        // Stopped by the final recheck: skip without touching the CLI.
+        let s = FakeSystem(netstat: [conflictRoutes], status: runningThenStopped(3))
+        let clock = Locked(0.0)
+        let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20])
+        XCTAssertEqual(results, [.observed, .observed, .reconnectSkipped("conditions changed before disconnect")])
+        XCTAssertEqual(s.count(downKey) + s.count(upKey), 0)
+    }
+
+    func testSessionNetworkChangesRestartEvidenceButKeepCooldown() async {
+        let s = FakeSystem(netstat: [missingRoutes])
+        let clock = Locked(0.0), interfaces = Locked(baseInterfaces), repairs = Locked(0)
+        let c = coordinator(s, clock: clock, interfaces: interfaces, repairs: repairs)
+        var results = await checks(c, clock, at: [0])
+        interfaces.value["en0"] = ["10.0.0.20"] // a different Wi-Fi behind the same router address
+        results += await checks(c, clock, at: [10, 20])
+        interfaces.value["en0"] = ["172.16.0.20"]
+        results += await checks(c, clock, at: [60, 70, 130, 140])
+        // Stable again at 70, but the 120s route cooldown from 20 still holds until 140.
+        XCTAssertEqual(results, [.observed, .observed, .routeRepair(.repaired), .observed, .observed, .observed, .routeRepair(.repaired)])
+        XCTAssertEqual(repairs.value, 2)
+        XCTAssertEqual(s.count(addKey), 0) // the session never runs route itself
+
+        let moved = FakeSystem(netstat: [missingRoutes, routes(gateway: "198.18.0.3")])
+        let clock2 = Locked(0.0)
+        let gatewayChanged = await checks(coordinator(moved, clock: clock2), clock2, at: [0, 10, 20])
+        XCTAssertEqual(gatewayChanged, [.observed, .observed, .routeRepair(.repaired)])
+    }
+
+    func testSessionBlocksOnCGNATOwnershipOrPublicProbeFailure() async {
+        for s in [FakeSystem(netstat: [routes(gateway: "100.64.0.1")],
+                             ifconfig: ifconfigText("inet 100.64.0.2 --> 100.64.0.2 netmask 0xffc00000")),
+                  FakeSystem(ps: "/sbin/launchd\n"),
+                  FakeSystem(netstat: [conflictRoutes], ps: "/tmp/Applications/Astrill.app/Contents/MacOS/Astrill\n"),
+                  FakeSystem(curl: ProcessOutput(status: 7, stdout: Data())),
+                  FakeSystem(netstat: [conflictRoutes], curl: timedOut)] {
+            let clock = Locked(0.0), repairs = Locked(0)
+            let results = await checks(coordinator(s, clock: clock, repairs: repairs), clock, at: tenMinutes)
+            XCTAssertTrue(results.allSatisfy { $0 == .observed })
+            XCTAssertEqual(repairs.value, 0)
+            XCTAssertEqual(s.count(downKey), 0)
+        }
+    }
+
+    func testSessionRestoresAfterDownTimeoutOnlyWhenOurTransitionIsConfirmed() async {
+        let stoppedAfter = FakeSystem(netstat: [conflictRoutes], status: runningThenStopped(4))
+        stoppedAfter.set(downKey, [timedOut])
+        let intentFlipped = FakeSystem(netstat: [conflictRoutes], status: Array(repeating: runningJSON, count: 4) + ["garbage"],
+                                       prefs: Array(repeating: intentOn, count: 4) + [intentOff])
+        intentFlipped.set(downKey, [timedOut])
+        let stillRunning = FakeSystem(netstat: [conflictRoutes])
+        stillRunning.set(downKey, [timedOut])
+        let upFails = FakeSystem(netstat: [conflictRoutes], status: runningThenStopped(4))
+        upFails.set(upKey, [ProcessOutput(status: 1, stdout: Data())])
+
+        let expected: [(FakeSystem, SessionCheckResult, Int)] = [
+            (FakeSystem(netstat: [conflictRoutes]), .reconnected, 1),
+            (stoppedAfter, .reconnected, 1), (intentFlipped, .reconnected, 1),
+            (stillRunning, .reconnectFailed("disconnect not confirmed"), 0),
+            (upFails, .reconnectFailed("reconnect not confirmed"), 1),
+        ]
+        for (s, result, ups) in expected {
+            let clock = Locked(0.0)
+            let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20])
+            XCTAssertEqual(results, [.observed, .observed, result])
+            XCTAssertEqual(s.count(downKey), 1)
+            XCTAssertEqual(s.count(upKey), ups)
+        }
+    }
+
+    func testOverlappingChecksAreRejected() async {
+        let s = FakeSystem(netstat: [healthyRoutes], delay: 20_000_000)
+        let c = coordinator(s, clock: Locked(0.0))
+        async let first = c.check()
+        async let second = c.check()
+        let results = await [first, second]
+        XCTAssertTrue(results.contains(.busy))
+        XCTAssertTrue(results.contains(.observed))
+    }
+}
