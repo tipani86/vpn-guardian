@@ -32,6 +32,8 @@ public actor SessionRepairCoordinator {
     public static let restoreAttempts = 3
     public static let restoreBackoff = 10.0 // doubles after each failed retry
     public static let restoreWindow = 120.0
+    /// Minimum spacing between disconnects, automatic or confirmed manual; checked before a manual one.
+    public static let manualReconnectInterval = 120.0
 
     private struct PendingRestore {
         let network: String
@@ -51,6 +53,14 @@ public actor SessionRepairCoordinator {
     private var pending: PendingRestore?
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
+    private var lastDisconnectAt = -Double.infinity
+    private let reconnecting = Flag()
+
+    /// True while `tailscale down` or a restoring `up` runs: quitting then could leave Tailscale stopped.
+    public nonisolated var isReconnecting: Bool { reconnecting.value }
+
+    /// A failed `up` after our own `down` is still being retried by later checks.
+    public var hasPendingRestore: Bool { pending != nil }
 
     /// `requestRouteRepair` is meant for `PrivilegedRepairClient().repair()`, which reaches the root helper's
     /// no-argument `GatewayRouteRepair.repair()`.
@@ -75,7 +85,8 @@ public actor SessionRepairCoordinator {
         restoreEpoch += 1
     }
 
-    public func check() async -> SessionCheckResult {
+    /// With `repairs: false` only a pending restore of our own stop continues; RecoveryPolicy is not consulted.
+    public func check(repairs: Bool = true) async -> SessionCheckResult {
         guard geteuid() != 0 else { return .notUserSession }
         guard !checking else { return .busy }
         checking = true
@@ -89,6 +100,7 @@ public actor SessionRepairCoordinator {
             network = observation.network
         }
         if let restored = await retryRestore(observation) { return restored }
+        guard repairs else { return .observed }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
         case nil: return .observed
         case .repairGatewayRoute(_)?: return .routeRepair(await requestRouteRepair())
@@ -149,6 +161,38 @@ public actor SessionRepairCoordinator {
               RecoveryPolicy.supports(.reconnectTailscale, snapshot: fresh.snapshot, facts: fresh.facts) else {
             return .reconnectSkipped("conditions changed before disconnect")
         }
+        return await disconnectAndRestore(network: decided.network, epoch: epoch)
+    }
+
+    /// The confirmed manual reconnect: the same guarded down/up, gated on one fresh observation (Tailscale running
+    /// with saved intent on, Astrill identified, its host route healthy and the tunnel's public probe passing)
+    /// instead of conflict evidence. Shares the rate limit and RecoveryPolicy's cooldown with automatic reconnects.
+    public func reconnectNow() async -> SessionCheckResult {
+        guard geteuid() != 0 else { return .notUserSession }
+        guard !checking else { return .busy }
+        checking = true
+        defer { checking = false }
+        if let stop = interruption() { return stop }
+        guard pending == nil else { return .reconnectSkipped("a restore is still pending") }
+        guard clock() - lastDisconnectAt >= Self.manualReconnectInterval else {
+            return .reconnectSkipped("rate limited: at most one reconnect every 2 minutes")
+        }
+        let epoch = restoreEpoch
+        let o = await observe()
+        if let stop = interruption() { return stop }
+        let f = o.facts
+        guard epoch == restoreEpoch, case .healthy = o.snapshot.astrill, o.snapshot.tailscale.isRunning,
+              f.tailscaleIntentOn, f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else {
+            return .reconnectSkipped("needs Tailscale running with its saved intent on and Astrill verified healthy")
+        }
+        policy.noteReconnect(at: clock())
+        return await disconnectAndRestore(network: o.network, epoch: epoch)
+    }
+
+    private func disconnectAndRestore(network: String, epoch: Int) async -> SessionCheckResult {
+        lastDisconnectAt = clock()
+        reconnecting.value = true
+        defer { reconnecting.value = false }
         let run = self.run, cli = TailscaleStatusParser.cliPath
         let down = await run(cli, ["down"], 15)
         if !down.succeeded {
@@ -159,8 +203,14 @@ public actor SessionRepairCoordinator {
             }
         }
         // Deliberately not gated on pause or cancellation: we stopped it, so restore the saved intent.
-        if await run(cli, ["up"], 20).succeeded { return .reconnected }
-        return await holdRestore(PendingRestore(network: decided.network, deadline: clock() + Self.restoreWindow), epoch: epoch)
+        if await tailscaleUp() { return .reconnected }
+        return await holdRestore(PendingRestore(network: network, deadline: clock() + Self.restoreWindow), epoch: epoch)
+    }
+
+    private func tailscaleUp() async -> Bool {
+        reconnecting.value = true
+        defer { reconnecting.value = false }
+        return await run(TailscaleStatusParser.cliPath, ["up"], 20).succeeded
     }
 
     /// Re-runs only `up`, never `down`, while each check still shows our own stop on the same network.
@@ -179,7 +229,7 @@ public actor SessionRepairCoordinator {
         pending = nil
         restore.attempts += 1
         let epoch = restoreEpoch
-        if await run(TailscaleStatusParser.cliPath, ["up"], 20).succeeded { return .reconnected }
+        if await tailscaleUp() { return .reconnected }
         return await holdRestore(restore, epoch: epoch)
     }
 
@@ -205,5 +255,15 @@ public actor SessionRepairCoordinator {
         let s = await run(cli, ["status", "--json"], 5)
         let p = await run(cli, ["debug", "prefs"], 5)
         return (TailscaleStatusParser.state(from: s), Self.wantRunning(p))
+    }
+}
+
+/// Readable without awaiting the actor, e.g. from a synchronous quit handler.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    var value: Bool {
+        get { lock.withLock { on } }
+        set { lock.withLock { on = newValue } }
     }
 }
