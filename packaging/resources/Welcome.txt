@@ -4,7 +4,7 @@ This package installs:
 
 - VPN Guardian.app in /Applications. It is a status-bar app and is not opened by the installer.
 
-- The optional route-repair helper, /Library/PrivilegedHelperTools/local.vpnguardian.helper, registered with launchd as an on-demand LaunchDaemon. It does not run at startup or in the background: launchd starts it only when VPN Guardian asks for a gateway-route repair, and it accepts requests from one user account only.
+- The route-repair helper, /Library/PrivilegedHelperTools/local.vpnguardian.helper, registered with launchd as an on-demand LaunchDaemon. It is not started at installation or startup: launchd starts it for a gateway-route repair request. Once activated, it may remain idle waiting for requests, which it accepts from one user account only.
 
 Which account the helper serves:
 

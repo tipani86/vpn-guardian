@@ -120,6 +120,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         onboardingDue = bundled && defaults?.bool(forKey: Key.onboarded) != true
         updateButton()
         if !monitorOnly { Task { helperStatus = await HelperStatus.read() } }
+        startLoop()
+    }
+
+    private func startLoop() {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -330,6 +334,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             menu.addItem(action("Tailscale Route Binding…", #selector(routeBinding), enabled: live && MaintenanceContract.installed))
         }
         menu.addItem(action("Welcome & Setup…", #selector(openOnboarding), enabled: !onboardingOpen))
+        if !monitorOnly { menu.addItem(action("Uninstall VPN Guardian…", #selector(uninstall), enabled: idle && canUninstall)) }
 
         menu.addItem(.separator())
         menu.addItem(info("Monitors only while open; quitting stops checks and repairs", color: .secondaryLabelColor))
@@ -578,6 +583,80 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         tell("Tailscale route binding", reply.message(for: command))
     }
 
+    // MARK: Uninstall
+
+    /// Only the package-installed copy of the full edition, with the root-owned utility present.
+    private var canUninstall: Bool {
+        live && !monitorOnly && Bundle.main.bundlePath == MaintenanceContract.installedApp
+            && Bundle.main.bundleIdentifier == "local.vpnguardian" && MaintenanceContract.installed
+    }
+
+    /// One fixed command through the administrator prompt. Monitoring stops first and every action stays blocked until
+    /// it returns; preferences are kept unless the user opts to clear them. Raw output is never shown or logged.
+    @objc private func uninstall() {
+        guard canUninstall, activity == nil else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Uninstall VPN Guardian?"
+        alert.informativeText = """
+            Removes this app, the route helper and its launchd job, the maintenance utility and the package receipt, each \
+            only after checking it is VPN Guardian's; anything else is left alone. macOS asks for an administrator \
+            password. Routes, DNS and Tailscale are not touched, and Tailscale is not restarted.
+            """
+        let prefs = NSButton(checkboxWithTitle: "Also clear VPN Guardian's preferences", target: nil, action: nil)
+        let revert = NSButton(checkboxWithTitle: "Also revert the Tailscale route binding, if VPN Guardian created it",
+                              target: nil, action: nil)
+        let stack = NSStackView(views: [prefs, revert])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.setFrameSize(stack.fittingSize)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Uninstall…")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let command: MaintenanceContract.Command = revert.state == .on ? .uninstallRevert : .uninstall
+        let clearPrefs = prefs.state == .on
+
+        activity = "Uninstalling…" // beginOperation and every idle-gated menu item now refuse
+        updateButton()
+        loop?.cancel()
+        Task {
+            await coordinator.setPaused(true)
+            let pendingRestore = await coordinator.hasPendingRestore
+            if coordinator.isReconnecting || pendingRestore {
+                return abortUninstall("Tailscale is being restored",
+                                      "Wait until VPN Guardian has finished restoring Tailscale, then try again. Nothing was removed.")
+            }
+            guard MaintenanceContract.installed else {
+                return abortUninstall("Maintenance utility unavailable", "It is no longer installed as a root-owned file. Nothing was run.")
+            }
+            // The login item is VPN Guardian's own; it is unregistered while the bundle still exists, and restored if
+            // nothing was removed.
+            let login = loginStatus
+            if login == .enabled || login == .requiresApproval { try? await SMAppService.mainApp.unregister() }
+            var error: NSDictionary?
+            let output = NSAppleScript(source: MaintenanceContract.appleScript(command))?.executeAndReturnError(&error).stringValue
+            let reply = MaintenanceContract.parse(error == nil ? output : nil, for: command)
+            log("Uninstall: \(reply.rawValue)")
+            guard reply != .unavailable else {
+                if login == .enabled || login == .requiresApproval { try? SMAppService.mainApp.register() }
+                return abortUninstall("VPN Guardian was not uninstalled", reply.message(for: command))
+            }
+            if clearPrefs, let id = Bundle.main.bundleIdentifier { defaults?.removePersistentDomain(forName: id) }
+            var text = reply.message(for: command) + (clearPrefs ? " Its preferences were cleared." : " Its preferences were kept.")
+            if reply == .partial { text += " To retry: \(MaintenanceContract.offlineUninstall)" }
+            tell(reply == .partial ? "VPN Guardian partly uninstalled" : "VPN Guardian uninstalled", text + " It will now quit.")
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func abortUninstall(_ title: String, _ text: String) {
+        activity = nil
+        updateButton()
+        startLoop() // each operation sets the coordinator's pause state again
+        tell(title, text)
+    }
+
     // MARK: Onboarding
 
     @objc private func openOnboarding() { Task { await showOnboarding() } }
@@ -726,7 +805,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         let titles = Set(c.menu.items.map(\.title))
         let shared = ["Routes look healthy", "Check Now", "Pause Monitoring", "Recent Activity", "Welcome & Setup…",
                       "IPv6: not monitored (coverage unverified)", "Quit VPN Guardian"]
-        let repairs = ["Repair Now…", "Reconnect Tailscale…", "Automatic Self-Healing", "Tailscale Route Binding…"]
+        let repairs = ["Repair Now…", "Reconnect Tailscale…", "Automatic Self-Healing", "Tailscale Route Binding…",
+                       "Uninstall VPN Guardian…"]
         let monitor = [monitorLabel, AppEdition.helperNotUsed]
         let present = shared + (monitorOnly ? monitor : repairs), absent = monitorOnly ? repairs : monitor
         return present.allSatisfy(titles.contains) && !absent.contains(where: titles.contains)

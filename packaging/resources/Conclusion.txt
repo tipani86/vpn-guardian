@@ -4,4 +4,6 @@ Open VPN Guardian from /Applications when you want it. The installer did not sta
 
 The route-repair helper is registered but not running. launchd starts it only when VPN Guardian, running as the authorized user, requests a gateway-route repair.
 
-To remove only the helper, run scripts/helper-uninstall.sh from the VPN Guardian source. To remove the app, quit it and move VPN Guardian.app to the Trash.
+To remove VPN Guardian, choose Uninstall VPN Guardian… from its menu, or run this in Terminal (it works offline and removes only VPN Guardian's own files):
+sudo /Library/PrivilegedHelperTools/local.vpnguardian.maintenance uninstall
+Use uninstall-revert instead of uninstall to also remove a Tailscale route binding that VPN Guardian set and that is unchanged. Your preferences are kept unless you choose to clear them in the app.

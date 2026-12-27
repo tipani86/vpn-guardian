@@ -1,6 +1,7 @@
 #!/bin/bash
-# VPN Guardian package postinstall: forces root:wheel on the payload, verifies it is what was packaged, then
-# registers the on-demand helper (or keeps an existing registration and its authorized UID).
+# VPN Guardian package postinstall: verifies the payload is root-owned and exactly what was packaged, then registers
+# the on-demand helper (or keeps an existing registration and its authorized UID). On any failure it restores the
+# version preinstall saved; a first install has nothing to restore and keeps its unregistered files.
 # Self-contained root script: reads no repo files and sources nothing; build-package.sh fills in @...@ values.
 # Never launches the app or touches DNS, Tailscale, network, login items or preferences.
 set -euo pipefail
@@ -10,28 +11,35 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # BEGIN COMMON: identical in preinstall and postinstall (build-package.sh refuses to build otherwise)
 NEW_BUILD=@BUILD@
 HELPER_SHA=@HELPER_SHA256@
+MAINT_SHA=@MAINT_SHA256@
 LABEL=local.vpnguardian.helper # = HelperContract.label
 APP="/Applications/VPN Guardian.app"
 BIN=/Library/PrivilegedHelperTools/$LABEL
 PLIST=/Library/LaunchDaemons/$LABEL.plist
+MAINT=/Library/PrivilegedHelperTools/local.vpnguardian.maintenance # = MaintenanceContract.path
+STATE=/private/var/db/local.vpnguardian
+BACKUP=$STATE/upgrade
 die() { echo "VPN Guardian ${0##*/}: $*" >&2; exit 1; }
-[[ $NEW_BUILD =~ ^[0-9]{1,9}$ && $HELPER_SHA =~ ^[0-9a-f]{64}$ ]] || die "not built by scripts/build-package.sh"
+[[ $NEW_BUILD =~ ^[0-9]{1,9}$ && $HELPER_SHA =~ ^[0-9a-f]{64}$ && $MAINT_SHA =~ ^[0-9a-f]{64}$ ]] ||
+    die "not built by scripts/build-package.sh"
 [[ $(id -u) == 0 ]] || die "runs only as root inside macOS Installer"
 [[ $# -ge 3 && $2 == / && $3 == / ]] || die "installs only to the startup volume"
+# BEGIN CHECKS: identical in preinstall, postinstall and the maintenance utility (build-package.sh checks)
 present() { [[ -e $1 || -L $1 ]]; }
 ROOTDEV=$(stat -f %d /Library)
 local_path() { [[ $(stat -f %d "$1") == "$ROOTDEV" ]]; }
 protected() { # real local directory, root-owned, not group/other writable
     [[ -d $1 && ! -L $1 && $(stat -f %u "$1") == 0 ]] && (( (8#$(stat -f %Lp "$1") & 8#022) == 0 )) && local_path "$1"
 }
-protected /private/var/db || die "untrusted state directory"
-UID_FILE=/private/var/db/$LABEL.console-uid
-nonroot_uid() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 < 2147483648 )); }
-console_uid() { # the user at the Mac's screen: never sudo's caller, root/loginwindow or Setup Assistant (< 501)
-    local u
-    u=$(stat -f %u /dev/console) && nonroot_uid "$u" && (( u >= 501 )) && id -un "$u" >/dev/null 2>&1 && echo "$u"
+root_file() { # regular, single-link, root-owned local file that no one else can write
+    [[ -f $1 && ! -L $1 && $(stat -f %u "$1") == 0 && $(stat -f %l "$1") == 1 ]] &&
+        (( (8#$(stat -f %Lp "$1") & 8#022) == 0 )) && local_path "$1"
 }
-running() { pgrep -x VPNGuardian >/dev/null; }
+state_dir() { # VPN Guardian's root-only state folder (mode 700), created when missing
+    if ! present "$STATE"; then mkdir -m 700 "$STATE" && chown root:wheel "$STATE" || return 1; fi
+    [[ -d $STATE && ! -L $STATE && $(stat -f %u "$STATE") == 0 && $(stat -f %Lp "$STATE") == 700 ]] && local_path "$STATE"
+}
+nonroot_uid() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 < 2147483648 )); }
 no_links() { [[ -z $(find "$1" -type l) ]]; }
 app_build() { # CFBundleVersion of $APP; fails unless it is a real, local, symlink-free VPN Guardian bundle
     local info="$APP/Contents/Info.plist"
@@ -40,53 +48,101 @@ app_build() { # CFBundleVersion of $APP; fails unless it is a real, local, symli
         plutil -extract CFBundleVersion raw -o - "$info"
 }
 ours_bin() { # a single-link, root-owned local file signed with the helper's identifier
-    [[ -f $BIN && ! -L $BIN && $(stat -f %u "$BIN") == 0 && $(stat -f %l "$BIN") == 1 ]] && local_path "$BIN" &&
+    root_file "$BIN" &&
         codesign --display --verbose=2 "$BIN" 2>&1 | grep -Fx "Identifier=$LABEL" >/dev/null
 }
 plist_uid() { # owner UID from this helper's LaunchDaemon plist; fails unless its job is exactly ours
     local u
-    [[ -f $PLIST && ! -L $PLIST && $(stat -f %u "$PLIST") == 0 ]] && local_path "$PLIST" &&
+    root_file "$PLIST" &&
         [[ $(plutil -extract Label raw -o - "$PLIST" 2>/dev/null) == "$LABEL" &&
            $(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null) == "$BIN" &&
            $(plutil -extract ProgramArguments.1 raw -o - "$PLIST" 2>/dev/null) == --owner-uid ]] &&
         ! plutil -extract ProgramArguments.3 raw -o - "$PLIST" >/dev/null 2>&1 &&
         u=$(plutil -extract ProgramArguments.2 raw -o - "$PLIST" 2>/dev/null) && nonroot_uid "$u" && echo "$u"
 }
+# END CHECKS
+protected /private/var/db || die "untrusted state directory"
+UID_FILE=/private/var/db/$LABEL.console-uid
+console_uid() { # the user at the Mac's screen: never sudo's caller, root/loginwindow or Setup Assistant (< 501)
+    local u
+    u=$(stat -f %u /dev/console) && nonroot_uid "$u" && (( u >= 501 )) && id -un "$u" >/dev/null 2>&1 && echo "$u"
+}
+running() { pgrep -x VPNGuardian >/dev/null; }
 # END COMMON
 
 [[ -f $UID_FILE && ! -L $UID_FILE && $(stat -f %u "$UID_FILE") == 0 ]] || die "preinstall did not run"
 EXPECTED=$(<"$UID_FILE")
 rm -f "$UID_FILE"
 nonroot_uid "$EXPECTED" || die "unreadable preinstall state"
-same_console() { [[ $(console_uid) == "$EXPECTED" ]]; }
-same_console || die "the console user changed during installation; helper not registered"
-! running || die "VPN Guardian started during installation; quit it and install again"
+state_dir && [[ -d $BACKUP && ! -L $BACKUP ]] || die "preinstall did not run"
 
-# Payload: force root:wheel and confirm it is exactly what was packaged before registering anything.
-[[ $(app_build) == "$NEW_BUILD" ]] || die "$APP is missing or is not build $NEW_BUILD"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
-codesign --verify --strict "$APP" || die "$APP has no valid code signature"
-protected /Library/PrivilegedHelperTools || die "/Library/PrivilegedHelperTools is not a protected local directory"
-[[ -f $BIN && ! -L $BIN ]] && local_path "$BIN" || die "$BIN is missing"
-chown root:wheel "$BIN"
-chmod 555 "$BIN"
-[[ $(shasum -a 256 "$BIN" | cut -c1-64) == "$HELPER_SHA" ]] || die "$BIN does not match the packaged helper"
-ours_bin && codesign --verify --strict "$BIN" || die "$BIN has no valid VPN Guardian helper signature"
-
-# Registration. Failures undo only what this step placed; the payload itself stays (rollback: later commit).
 STAGE="" PLACED=0 LOADED=0 DONE=0
+restore() { # puts back what preinstall saved; never reads or runs anything from the payload
+    local ok=1 saved=0 t
+    if [[ -d $BACKUP/app && ! -L $BACKUP/app ]]; then
+        saved=1
+        if t=$(mktemp -d "$STATE/failed.XXXXXX"); then
+            if present "$APP"; then
+                if [[ $(app_build) == "$NEW_BUILD" ]]; then mv "$APP" "$t/app" || ok=0
+                else ok=0; fi
+            fi
+            if present "$APP"; then ok=0; else mv "$BACKUP/app" "$APP" || ok=0; fi
+            if (( ok )); then rm -rf "$t" || true; fi
+        else
+            ok=0
+        fi
+    fi
+    if [[ -f $BACKUP/helper ]]; then saved=1; mv -f "$BACKUP/helper" "$BIN" || ok=0; fi
+    if [[ -f $BACKUP/maintenance ]]; then saved=1; mv -f "$BACKUP/maintenance" "$MAINT" || ok=0; fi
+    if [[ -f $BACKUP/plist ]]; then
+        saved=1
+        launchctl bootout "system/$LABEL" 2>/dev/null || true
+        mv -f "$BACKUP/plist" "$PLIST" || ok=0
+        if [[ -e $BACKUP/loaded ]]; then launchctl bootstrap system "$PLIST" || ok=0; fi
+    fi
+    if (( ! ok )); then
+        echo "VPN Guardian postinstall: could not fully restore the previous version; its root-only copy stays in $BACKUP" >&2
+        return
+    fi
+    rm -rf "$BACKUP" || true
+    if (( saved )); then
+        echo "VPN Guardian postinstall: restored the previously installed version" >&2
+    else
+        echo "VPN Guardian postinstall: helper not registered; remove the installed files with: sudo $MAINT uninstall" >&2
+    fi
+}
 cleanup() {
-    if (( ! DONE )); then
+    if (( DONE )); then
+        rm -rf "$BACKUP" || true
+    else
         if (( LOADED )); then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
         if (( PLACED )); then rm -f "$PLIST" || true; fi
-        echo "VPN Guardian postinstall: helper registration not completed; app and helper files remain" >&2
+        restore
     fi
     if [[ -n $STAGE ]]; then rm -rf "$STAGE" || true; fi
 }
 trap cleanup EXIT
-trap '' INT TERM HUP # bounded steps; failures still clean up via the EXIT trap
+trap '' INT TERM HUP # bounded steps; failures still restore via the EXIT trap
 
+same_console() { [[ $(console_uid) == "$EXPECTED" ]]; }
+same_console || die "the console user changed during installation; helper not registered"
+! running || die "VPN Guardian started during installation; quit it and install again"
+
+# Payload. Installer already set root ownership; it is verified, never changed recursively in admin-writable /Applications.
+[[ $(app_build) == "$NEW_BUILD" ]] || die "$APP is missing or is not build $NEW_BUILD"
+[[ -z $(find "$APP" \( ! -user root -o -perm -g+w -o -perm -o+w -o \( -type f -links +1 \) \) -print -quit) ]] ||
+    die "$APP has items that are not root-owned, are writable by others or are hard-linked"
+codesign --verify --strict "$APP" || die "$APP has no valid code signature"
+protected /Library/PrivilegedHelperTools || die "/Library/PrivilegedHelperTools is not a protected local directory"
+for f in "$BIN" "$MAINT"; do root_file "$f" || die "$f is missing or unsafe"; done
+chown root:wheel "$BIN" "$MAINT" # single files inside a protected directory
+chmod 555 "$BIN" "$MAINT"
+[[ $(shasum -a 256 "$BIN" | cut -c1-64) == "$HELPER_SHA" ]] || die "$BIN does not match the packaged helper"
+ours_bin && codesign --verify --strict "$BIN" || die "$BIN has no valid VPN Guardian helper signature"
+[[ $(shasum -a 256 "$MAINT" | cut -c1-64) == "$MAINT_SHA" ]] && root_file "$MAINT" ||
+    die "$MAINT does not match the packaged maintenance utility"
+
+# Registration.
 if present "$PLIST"; then
     OWNER=$(plist_uid) || die "$PLIST changed during installation; left untouched"
     echo "Keeping the existing helper authorization for UID $OWNER."

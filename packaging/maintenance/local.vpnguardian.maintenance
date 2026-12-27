@@ -1,0 +1,198 @@
+#!/bin/bash
+# VPN Guardian maintenance utility, installed root-owned with mode 0555 (not setuid) at
+# /Library/PrivilegedHelperTools/local.vpnguardian.maintenance. Run it as root (sudo, or VPN Guardian's administrator
+# prompt) with exactly one fixed command. It takes no paths and sources nothing:
+#   binding-status    TS_BIND_TO_INTERFACE_BY_ROUTE in Tailscale's standalone env file   enabled|absent|conflict|unavailable
+#   binding-enable    only if that file is absent, create it holding just the setting    changed|enabled|conflict|unavailable
+#   binding-revert    delete the file only if this utility created it and it is unchanged reverted|absent|kept|unavailable
+#   uninstall         remove VPN Guardian's own installed files, job and receipt          removed|partial|unavailable
+#   uninstall-revert  binding-revert, then uninstall                                     removed|kept|partial|unavailable
+# stdout is that one word (exit 0); explanations go to stderr. It never restarts Tailscale, uses launchctl only for
+# VPN Guardian's own job, and touches no DNS, routes, network settings or credentials.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+trap '' INT TERM HUP # short, bounded steps
+
+LABEL=local.vpnguardian.helper # = HelperContract.label
+APP="/Applications/VPN Guardian.app"
+BIN=/Library/PrivilegedHelperTools/$LABEL
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+MAINT=/Library/PrivilegedHelperTools/local.vpnguardian.maintenance
+STATE=/private/var/db/local.vpnguardian
+UID_FILE=/private/var/db/$LABEL.console-uid
+PKGID=local.vpnguardian.pkg
+ENV_DIR=/private/var/root/Library/Containers/io.tailscale.ipn.macsys.network-extension/Data
+ENV_FILE=$ENV_DIR/tailscaled-env.txt
+SETTING=TS_BIND_TO_INTERFACE_BY_ROUTE=true
+MARK=$STATE/binding-created # "<device> <inode>" of the env file this utility created
+note() { echo "${0##*/}: $*" >&2; }
+
+[[ $# -eq 1 ]] || { note "usage: sudo $MAINT binding-status|binding-enable|binding-revert|uninstall|uninstall-revert"; exit 2; }
+[[ $(id -u) == 0 ]] || { note "run as root: sudo $MAINT $1"; exit 2; }
+
+# BEGIN CHECKS: identical in preinstall, postinstall and the maintenance utility (build-package.sh checks)
+present() { [[ -e $1 || -L $1 ]]; }
+ROOTDEV=$(stat -f %d /Library)
+local_path() { [[ $(stat -f %d "$1") == "$ROOTDEV" ]]; }
+protected() { # real local directory, root-owned, not group/other writable
+    [[ -d $1 && ! -L $1 && $(stat -f %u "$1") == 0 ]] && (( (8#$(stat -f %Lp "$1") & 8#022) == 0 )) && local_path "$1"
+}
+root_file() { # regular, single-link, root-owned local file that no one else can write
+    [[ -f $1 && ! -L $1 && $(stat -f %u "$1") == 0 && $(stat -f %l "$1") == 1 ]] &&
+        (( (8#$(stat -f %Lp "$1") & 8#022) == 0 )) && local_path "$1"
+}
+state_dir() { # VPN Guardian's root-only state folder (mode 700), created when missing
+    if ! present "$STATE"; then mkdir -m 700 "$STATE" && chown root:wheel "$STATE" || return 1; fi
+    [[ -d $STATE && ! -L $STATE && $(stat -f %u "$STATE") == 0 && $(stat -f %Lp "$STATE") == 700 ]] && local_path "$STATE"
+}
+nonroot_uid() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 < 2147483648 )); }
+no_links() { [[ -z $(find "$1" -type l) ]]; }
+app_build() { # CFBundleVersion of $APP; fails unless it is a real, local, symlink-free VPN Guardian bundle
+    local info="$APP/Contents/Info.plist"
+    [[ -d $APP && ! -L $APP && -f $info ]] && local_path "$APP" && no_links "$APP" &&
+        [[ $(plutil -extract CFBundleIdentifier raw -o - "$info" 2>/dev/null) == local.vpnguardian ]] &&
+        plutil -extract CFBundleVersion raw -o - "$info"
+}
+ours_bin() { # a single-link, root-owned local file signed with the helper's identifier
+    root_file "$BIN" &&
+        codesign --display --verbose=2 "$BIN" 2>&1 | grep -Fx "Identifier=$LABEL" >/dev/null
+}
+plist_uid() { # owner UID from this helper's LaunchDaemon plist; fails unless its job is exactly ours
+    local u
+    root_file "$PLIST" &&
+        [[ $(plutil -extract Label raw -o - "$PLIST" 2>/dev/null) == "$LABEL" &&
+           $(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null) == "$BIN" &&
+           $(plutil -extract ProgramArguments.1 raw -o - "$PLIST" 2>/dev/null) == --owner-uid ]] &&
+        ! plutil -extract ProgramArguments.3 raw -o - "$PLIST" >/dev/null 2>&1 &&
+        u=$(plutil -extract ProgramArguments.2 raw -o - "$PLIST" 2>/dev/null) && nonroot_uid "$u" && echo "$u"
+}
+# END CHECKS
+
+env_parents() { # every folder down to Tailscale's Data folder is a real, local, root-owned one no one else can write
+    local d
+    for d in /private /private/var /private/var/root /private/var/root/Library /private/var/root/Library/Containers \
+             "${ENV_DIR%/Data}" "$ENV_DIR"; do
+        protected "$d" || return 1
+    done
+}
+
+binding_status() {
+    local key=${SETTING%%=*} all exact
+    if ! env_parents; then
+        note "Tailscale's standalone data folder is missing or not a root-only folder; nothing read"
+        echo unavailable; return
+    fi
+    if ! present "$ENV_FILE"; then echo absent; return; fi
+    if [[ ! -f $ENV_FILE || -L $ENV_FILE ]]; then note "$ENV_FILE is not a regular file; not read"; echo conflict; return; fi
+    all=$(grep -cE "^[[:space:]]*(export[[:space:]]+)?$key[[:space:]]*=" "$ENV_FILE" || true)
+    exact=$(grep -cFx "$SETTING" "$ENV_FILE" || true)
+    if (( all > 0 && all == exact )); then echo enabled; return; fi
+    note "$ENV_FILE has other content or another value; nothing changed"
+    echo conflict
+}
+
+binding_enable() {
+    local s id
+    s=$(binding_status)
+    if [[ $s != absent ]]; then echo "$s"; return; fi # an existing setting is reported, never claimed
+    if ! state_dir; then note "$STATE is not a root-only folder"; echo unavailable; return; fi
+    if present "$MARK"; then # left from a file that has since been deleted
+        root_file "$MARK" && rm "$MARK" || { note "unexpected $MARK"; echo unavailable; return; }
+    fi
+    # noclobber opens with O_EXCL: never follows a link or replaces a file that appeared meanwhile
+    if ! (set -C; printf '%s\n' "$SETTING" > "$ENV_FILE") 2>/dev/null; then echo unavailable; return; fi
+    id=$(stat -f '%d %i' "$ENV_FILE")
+    if printf '%s\n' "$id" > "$MARK.new" && mv -f "$MARK.new" "$MARK"; then echo changed; return; fi
+    rm -f "$ENV_FILE" "$MARK.new" # unrecorded files are never left claimed or orphaned
+    echo unavailable
+}
+
+binding_revert() {
+    local id want
+    if present "$STATE" && ! state_dir; then note "$STATE is not a root-only folder"; echo unavailable; return; fi
+    if ! present "$MARK"; then
+        if present "$ENV_FILE"; then note "VPN Guardian did not create $ENV_FILE; left in place"; echo kept
+        else echo absent; fi
+        return
+    fi
+    want='^[0-9]+ [0-9]+$'
+    if ! { env_parents && root_file "$MARK" && id=$(head -c 64 "$MARK") && [[ $id =~ $want ]]; }; then
+        note "cannot verify $MARK or Tailscale's data folder; nothing changed"; echo unavailable; return
+    fi
+    if ! present "$ENV_FILE"; then rm "$MARK"; echo absent; return; fi
+    if root_file "$ENV_FILE" && [[ $(stat -f '%d %i %z' "$ENV_FILE") == "$id $(( ${#SETTING} + 1 ))" &&
+                                   $(<"$ENV_FILE") == "$SETTING" ]]; then
+        if rm "$ENV_FILE" && rm "$MARK"; then echo reverted; else echo unavailable; fi
+        return
+    fi
+    rm "$MARK" # changed since it was created: no longer claimed
+    note "$ENV_FILE changed after VPN Guardian created it; left in place"
+    echo kept
+}
+
+remove_app() { # moves the bundle into the root-only state folder, re-checks it there, then deletes only that copy
+    local t
+    app_build >/dev/null && t=$(mktemp -d "$STATE/remove.XXXXXX") || return 1
+    if ! mv "$APP" "$t/app"; then rmdir "$t"; return 1; fi
+    if [[ -d $t/app && ! -L $t/app && -z $(find "$t/app" -type l) &&
+          $(plutil -extract CFBundleIdentifier raw -o - "$t/app/Contents/Info.plist" 2>/dev/null) == local.vpnguardian ]]; then
+        rm -rf "$t"
+        return
+    fi
+    if ! present "$APP"; then mv "$t/app" "$APP"; fi # swapped meanwhile: put back whatever it was
+    return 1
+}
+
+uninstall() { # $1: binding-revert's reply, or empty when the binding is left as it is
+    local result=removed job=ok d
+    case ${1:-} in
+        unavailable) note "Binding could not be verified; nothing uninstalled"; echo unavailable; return ;;
+        kept) result=kept ;;
+    esac
+    for d in /Library /Library/LaunchDaemons /Library/PrivilegedHelperTools /private/var/db; do
+        protected "$d" || { note "$d is not a protected local folder; nothing removed"; echo unavailable; return; }
+    done
+    state_dir || { note "$STATE is not a root-only folder; nothing removed"; echo unavailable; return; }
+
+    if present "$PLIST"; then
+        if ! plist_uid >/dev/null; then job="not VPN Guardian's"
+        elif launchctl print "system/$LABEL" >/dev/null 2>&1 && ! launchctl bootout "system/$LABEL" >&2; then job="still loaded"
+        elif ! rm "$PLIST"; then job="not removable"
+        fi
+    elif launchctl print "system/$LABEL" >/dev/null 2>&1; then
+        job="loaded without $PLIST"
+    fi
+    if [[ $job != ok ]]; then note "left the $LABEL job in place ($job)"; result=partial; fi
+    if present "$BIN"; then
+        if [[ $job == ok ]] && ours_bin && rm "$BIN"; then :; else note "left $BIN in place"; result=partial; fi
+    fi
+    if present "$APP"; then
+        remove_app || { note "left $APP in place: not a local, link-free VPN Guardian bundle"; result=partial; }
+    fi
+    if pkgutil --pkg-info "$PKGID" >/dev/null 2>&1; then
+        pkgutil --forget "$PKGID" >&2 || result=partial
+    fi
+    if root_file "$UID_FILE"; then rm "$UID_FILE"; fi
+
+    if [[ $result == partial ]]; then # this utility stays so the command can be reviewed and run again
+        note "kept $MAINT and $STATE"
+    elif ! { rm -f "$MARK" && rmdir "$STATE" && root_file "$MAINT" && rm "$MAINT"; }; then
+        result=partial
+    fi
+    echo "$result"
+}
+
+if present "$STATE" && { ! state_dir || present "$STATE/upgrade"; }; then
+    note "Unexpected state or unfinished installation; preserve $STATE for recovery"
+    echo unavailable
+    exit 0
+fi
+case $1 in
+    binding-status) binding_status ;;
+    binding-enable) binding_enable ;;
+    binding-revert) binding_revert ;;
+    uninstall) uninstall "" ;;
+    uninstall-revert) uninstall "$(binding_revert)" ;;
+    *) note "unknown command: $1"; exit 2 ;;
+esac
