@@ -39,6 +39,7 @@ trap 'rm -rf "$WORK"' EXIT
 STAGE="$WORK/VPN Guardian.app"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$BIN" "$STAGE/Contents/MacOS/VPNGuardian"
+cp LICENSE "$STAGE/Contents/Resources/LICENSE"
 
 if swift scripts/make-icon.swift "$WORK/AppIcon.iconset" \
     && iconutil -c icns "$WORK/AppIcon.iconset" -o "$STAGE/Contents/Resources/AppIcon.icns"; then
@@ -67,7 +68,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>Local build</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Tianyi Pan. MIT License.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

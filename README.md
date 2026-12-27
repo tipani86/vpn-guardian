@@ -223,3 +223,7 @@ No live installer or uninstaller run was part of this release's checks. Neither 
 - `id`, `chown`, `launchctl`, `pkgutil` and `codesign` are fakes.
 
 It is **not** a test of the privileged installer.
+
+## License
+
+VPN Guardian is available under the [MIT License](LICENSE), copyright © 2026 Tianyi Pan. The same license notice is included in the app bundles and installer.
