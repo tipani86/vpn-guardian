@@ -121,7 +121,7 @@ public struct RecoveryPolicy: Sendable {
     /// Actionable evidence in one snapshot, or nil. The private HTTPS probe is deliberately ignored.
     private static func evidence(_ s: Snapshot, _ f: SafetyFacts) -> Evidence? {
         guard f.tailscaleIntentOn else { return nil }
-        if s.astrill == .off || s.astrill == .missing { return direct(s, f) }
+        if s.astrill == .off { return direct(s, f) }
         guard f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else { return nil }
         switch (s.astrill, s.tailscale, s.tailscaleRoute) {
         case (_, _, .unknownInterface), (_, _, .unavailable):
@@ -140,7 +140,7 @@ public struct RecoveryPolicy: Sendable {
         }
     }
 
-    /// No Astrill split default: only Tailscale's own state matters, gated on the internet being reachable directly.
+    /// Astrill off: only Tailscale's own state matters, gated on the internet being reachable directly.
     private static func direct(_ s: Snapshot, _ f: SafetyFacts) -> Evidence? {
         guard f.directPublicIPv4ProbeOK, let ts = s.tailscaleInterface, isTunnel(ts) else { return nil }
         switch (s.tailscale, s.tailscaleRoute) {

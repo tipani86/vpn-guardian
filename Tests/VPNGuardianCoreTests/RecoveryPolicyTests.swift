@@ -56,6 +56,7 @@ final class RecoveryPolicyTests: XCTestCase {
         for (s, f) in [(offline, SafetyFacts(tailscaleIntentOn: true)), // internet not reachable directly
                        (offline, noIntent),
                        (snap(.off), direct),                             // online: nothing to fix
+                       (snap(.missing, .running(online: false, healthCount: 1, ipv4: nil)), direct), // VPN still up
                        (snap(.off, .running(online: true, healthCount: 0, ipv4: nil), .physicalConflict(interface: "en0")), direct)] {
             var q = RecoveryPolicy()
             XCTAssertEqual(drive(&q, every10s(0, 600), s, f), [:])

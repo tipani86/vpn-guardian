@@ -228,6 +228,36 @@ final class GuardedRepairTests: XCTestCase {
         let results = await checks(c, clock, at: [0, 10, 20])
         XCTAssertEqual(results, [.observed, .observed, .reconnected])
         XCTAssertEqual(s.count(downKey), 1)
+
+        // A busy or rate-limited helper does not lead to a down/up that cannot remove the row.
+        for reply in [HelperReply.busy, .rateLimited] {
+            let s = FakeSystem(netstat: [withStray])
+            let clock = Locked(0.0)
+            let c = SessionRepairCoordinator(requestRouteRepair: { .repaired }, requestPrefixRepair: { reply.outcome },
+                                             run: s.run, interfaces: { baseInterfaces }, clock: { clock.value })
+            let results = await checks(c, clock, at: [0, 10, 20])
+            XCTAssertEqual(results, [.observed, .observed, .reconnectSkipped("route helper busy; will retry")])
+            XCTAssertEqual(s.count(downKey), 0)
+        }
+
+        // While a refused helper request is outstanding: a pause, or the user stopping Tailscale, blocks the fallback.
+        for change in ["pause", "stop"] {
+            let s = FakeSystem(netstat: [withStray])
+            let clock = Locked(0.0)
+            let box = Locked<SessionRepairCoordinator?>(nil)
+            let c = SessionRepairCoordinator(requestRouteRepair: { .repaired }, requestPrefixRepair: {
+                if change == "pause" { await box.value?.setPaused(true) } else {
+                    s.set(statusKey, [ok(stoppedJSON)])
+                    s.set(prefsKey, [ok(intentOff)])
+                }
+                return .refused("x")
+            }, run: s.run, interfaces: { baseInterfaces }, clock: { clock.value })
+            box.value = c
+            let results = await checks(c, clock, at: [0, 10, 20])
+            XCTAssertEqual(results, [.observed, .observed,
+                                     change == "pause" ? .paused : .reconnectSkipped("conditions changed before disconnect")], change)
+            XCTAssertEqual(s.count(downKey) + s.count(upKey), 0, change)
+        }
     }
 
     func testSessionReconnectsOfflineTailscaleWhileAstrillIsOff() async {
@@ -250,6 +280,13 @@ final class GuardedRepairTests: XCTestCase {
         XCTAssertEqual(s.count(downKey), 1)
         XCTAssertEqual(s.count(upKey), 1)
         XCTAssertEqual(s.count(addKey), 0)
+
+        // Still offline on the same network after the cooldown: no second reconnect, no loop.
+        s.set(statusKey, [ok(offline)])
+        let later = await checks(c, clock, at: Array(stride(from: 400.0, to: 1600, by: 10)))
+        XCTAssertFalse(later.contains(.reconnected))
+        XCTAssertTrue(later.contains(.reconnectSkipped("Tailscale stayed offline after a reconnect on this network")))
+        XCTAssertEqual(s.count(downKey), 1)
 
         // Without the internet reachable directly, Tailscale is left alone.
         let unreachable = FakeSystem(netstat: [direct], status: [offline])

@@ -71,7 +71,9 @@ public struct TailscalePrefixRepair: Sendable {
         for _ in 0..<2 {
             guard await inspect() == .stray(target) else { return .refused("network changed during checks") }
         }
-        // Naming the gateway makes the kernel match only this row.
+        // The kernel matches by destination and mask only, so the gateway is not a filter. Only one unscoped 100.64/10
+        // can exist, and the check just above saw ours; if another took its place since, the check below reports it
+        // and the coordinator's reconnect makes Tailscale install its own again.
         let delete = await run(GuardedCommands.route, ["-n", "delete", "-net", "100.64.0.0/10", target.gateway], 5)
         guard await inspect() == .clear else {
             return .failed(delete.succeeded ? "route still present after delete" : "route delete failed")

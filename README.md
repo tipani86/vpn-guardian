@@ -76,7 +76,7 @@ Manual repairs ask for confirmation. Automatic repairs require explicitly enabli
   - reconnect Tailscale by running `tailscale down` and then `tailscale up`.
 
   The helper never touches Astrill's or Tailscale's own routes or settings. The result is checked again before it is reported.
-- **When Astrill is off** (no split-default routes and no tunnel address in Astrill's range), the status reflects Tailscale alone instead of reporting a route problem. Self-healing then reconnects Tailscale if it stays offline, or if a physical interface holds the whole `100.64/10`, but only after a public HTTPS check bound to the physical default interface succeeds, so a network outage never triggers it.
+- **When Astrill is off** (no split-default routes and no tunnel interface with an IPv4 address outside `100.64/10`), the status reflects Tailscale alone instead of reporting a route problem. A VPN tunnel that is still up without its routes stays a route problem, and self-healing leaves it alone. With Astrill off, self-healing reconnects Tailscale if it stays offline (once per network, until Tailscale has been online again) or if a physical interface holds the whole `100.64/10`. It does so only after a public HTTPS check bound to the physical default interface succeeds, so a network outage never triggers it.
 - **Reconnect Tailscale…** runs `tailscale down` and then `tailscale up`. It runs only while Astrill looks healthy, or is off with the internet reachable directly, and at most once every 2 minutes.
 - **Tailscale Route Binding…**: see [below](#tailscale-route-binding).
 

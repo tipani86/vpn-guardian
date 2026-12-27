@@ -162,7 +162,8 @@ final class EvaluationTests: XCTestCase {
 
     func testAstrillOffIsNotAProblemAndTailscaleIsJudgedAlone() {
         let direct = table(baseRows + ["default 192.168.1.1 UGScg en0"] + tailscaleRows)
-        let off = Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: interfaces)
+        let noVPN = interfaces.filter { $0.key != "utun4" }
+        let off = Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: noVPN)
         XCTAssertEqual(off.astrill, .off)
         XCTAssertEqual(off.tailscaleRoute, .viaTunnel(interface: "utun3"))
         XCTAssertEqual(off.overall, .routesHealthy)
@@ -170,15 +171,16 @@ final class EvaluationTests: XCTestCase {
         XCTAssertEqual(off.publicIPv4Summary, "Not checked (Astrill off)")
 
         let offline = Evaluator.evaluate(netstat: direct, tailscale: .running(online: false, healthCount: 0, ipv4: "100.101.102.103"),
-                                         interfaces: interfaces)
+                                         interfaces: noVPN)
         XCTAssertEqual(offline.overall, .attention)
         XCTAssertTrue(offline.isFailing)
+        // Another VPN's tunnel address (any range outside 100.64/10) without split routes stays a problem.
+        XCTAssertEqual(Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: interfaces).astrill, .missing)
     }
 
     func testMissingAndAmbiguous() {
-        // An Astrill-range tunnel address without split defaults: connected but routes lost.
-        let lingering = interfaces.merging(["utun4": ["198.18.0.2"]]) { $1 }
-        let missing = Evaluator.evaluate(netstat: table(baseRows), tailscale: .missing, interfaces: lingering)
+        // A VPN tunnel address without split defaults: connected but routes lost.
+        let missing = Evaluator.evaluate(netstat: table(baseRows), tailscale: .missing, interfaces: interfaces)
         XCTAssertEqual(missing.astrill, .missing)
         XCTAssertEqual(missing.tailscaleRoute, .notApplicable)
         XCTAssertEqual(missing.overall, .problem)

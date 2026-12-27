@@ -57,6 +57,8 @@ public actor SessionRepairCoordinator {
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
     private var lastDisconnectAt = -Double.infinity
+    /// The network on which an offline Tailscale (Astrill off) was already reconnected once; cleared once it is online.
+    private var offlineReconnectNetwork: String?
     private let reconnecting = Flag()
 
     /// True while `tailscale down` or a restoring `up` runs: quitting then could leave Tailscale stopped.
@@ -111,7 +113,9 @@ public actor SessionRepairCoordinator {
         if observation.network != network {
             policy.resetStability() // new gateway or physical network: rebuild evidence, keep cooldowns
             network = observation.network
+            offlineReconnectNetwork = nil
         }
+        if case .running(online: true, _, _) = observation.snapshot.tailscale { offlineReconnectNetwork = nil }
         if let restored = await retryRestore(observation) { return restored }
         guard repairs else { return .observed }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
@@ -142,7 +146,7 @@ public actor SessionRepairCoordinator {
             facts.astrillIdentityConfirmed = true
             facts.noConflictingGateway = true
             if facts.tailscaleIntentOn { facts.tunnelPublicIPv4ProbeOK = await inspector.publicProbe(target.tunnel) }
-        } else if facts.tailscaleIntentOn, snapshot.astrill == .off || snapshot.astrill == .missing,
+        } else if facts.tailscaleIntentOn, snapshot.astrill == .off,
                   let physical = Self.physicalDefault(routes) {
             facts.directPublicIPv4ProbeOK = await inspector.directProbe(physical)
         }
@@ -177,21 +181,32 @@ public actor SessionRepairCoordinator {
         let epoch = restoreEpoch
         let fresh = await observe()
         if let stop = interruption() { return stop }
-        // Evidence only accrues while Running, so this also refuses Stopped.
-        guard epoch == restoreEpoch, fresh.network == decided.network,
-              fresh.snapshot.tailscaleInterface == decided.snapshot.tailscaleInterface,
-              fresh.snapshot.tailscaleRoute == decided.snapshot.tailscaleRoute,
-              RecoveryPolicy.supports(.reconnectTailscale, snapshot: fresh.snapshot, facts: fresh.facts) else {
-            return .reconnectSkipped("conditions changed before disconnect")
+        guard stillSupported(fresh, decided, epoch) else { return .reconnectSkipped("conditions changed before disconnect") }
+        // A network that blocks Tailscale (often why Astrill is used) keeps it offline: one try per network, not a loop.
+        if case .running(online: false, _, _) = fresh.snapshot.tailscale, case .viaTunnel = fresh.snapshot.tailscaleRoute {
+            guard offlineReconnectNetwork != decided.network else {
+                return .reconnectSkipped("Tailscale stayed offline after a reconnect on this network")
+            }
+            offlineReconnectNetwork = decided.network
         }
         // A static row via the physical gateway survives down/up, so have the helper remove just that row first.
         // Refused or unavailable falls back to the plain reconnect (e.g. a hotspot's on-link /10).
-        if case .physicalConflict = fresh.snapshot.tailscaleRoute, fresh.facts.fullPrefixConflict,
-           await requestPrefixRepair() == .repaired {
+        if case .physicalConflict = fresh.snapshot.tailscaleRoute, fresh.facts.fullPrefixConflict {
+            let outcome = await requestPrefixRepair()
             let after = await observe()
+            // The helper request can take minutes: pause, a user stop or a network change since then all win.
+            if let stop = interruption() { return outcome == .repaired ? .prefixReclaimed(reconnected: false) : stop }
+            // A busy or rate-limited helper says nothing about the row; down/up cannot remove it, so try again later.
+            if outcome == HelperReply.busy.outcome || outcome == HelperReply.rateLimited.outcome {
+                return .reconnectSkipped("route helper busy; will retry")
+            }
+            guard outcome == .repaired else {
+                guard stillSupported(after, decided, epoch) else { return .reconnectSkipped("conditions changed before disconnect") }
+                return await disconnectAndRestore(network: decided.network, epoch: epoch)
+            }
             if case .viaTunnel = after.snapshot.tailscaleRoute { return .prefixReclaimed(reconnected: false) }
             // Tailscale re-installs its own route on `up`; only while it is still running with its intent on.
-            guard interruption() == nil, epoch == restoreEpoch, after.network == decided.network,
+            guard epoch == restoreEpoch, after.network == decided.network,
                   after.snapshot.tailscale.isRunning, after.facts.tailscaleIntentOn else {
                 return .prefixReclaimed(reconnected: false)
             }
@@ -199,6 +214,15 @@ public actor SessionRepairCoordinator {
             return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
         }
         return await disconnectAndRestore(network: decided.network, epoch: epoch)
+    }
+
+    /// The same evidence as when the policy decided, on the same network, with no restore dropped in between.
+    /// Evidence only accrues while Running with the saved intent on, so this also refuses Stopped or a user stop.
+    private func stillSupported(_ o: Observation, _ decided: Observation, _ epoch: Int) -> Bool {
+        epoch == restoreEpoch && o.network == decided.network
+            && o.snapshot.tailscaleInterface == decided.snapshot.tailscaleInterface
+            && o.snapshot.tailscaleRoute == decided.snapshot.tailscaleRoute
+            && RecoveryPolicy.supports(.reconnectTailscale, snapshot: o.snapshot, facts: o.facts)
     }
 
     /// The confirmed manual reconnect: the same guarded down/up, gated on one fresh observation (Tailscale running

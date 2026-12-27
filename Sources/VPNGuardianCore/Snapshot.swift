@@ -69,11 +69,13 @@ public enum Evaluator {
         }
         let routes = NetstatParser.parse(netstat)
         var astrill = RouteAnalysis.astrill(routes)
-        // A tunnel address still in Astrill's range means it is connected but lost its routes: keep that a problem.
-        if astrill == .missing, !interfaces.values.joined().contains(where: { ipv4Value($0).map {
-            AstrillInspection.observedRange.contains(IPv4CIDR(network: $0, prefix: 32)) } ?? false }) {
-            astrill = .off
+        // Any tunnel IPv4 address outside Tailscale's range (Astrill's, whatever range it uses) means a VPN is still
+        // up without its routes: keep that a problem.
+        let otherTunnelUp = interfaces.contains { name, addresses in
+            isTunnel(name) && addresses.contains { a in
+                ipv4Value(a).map { !IPv4CIDR.tailscaleCGNAT.contains(IPv4CIDR(network: $0, prefix: 32)) } ?? false }
         }
+        if astrill == .missing, !otherTunnelUp { astrill = .off }
         if let tunnel = astrill.tunnel, tunnel == tsInterface {
             astrill = .ambiguous("split-default routes use the Tailscale interface")
         }
