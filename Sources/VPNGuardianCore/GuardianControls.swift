@@ -5,7 +5,7 @@ extension Snapshot {
     public var isHealthy: Bool { overall == .verifiedAccess || overall == .routesHealthy }
     /// A route problem or a failed tunnel probe. A deliberately stopped Tailscale is not a failure.
     public var isFailing: Bool {
-        if publicIPv4 == false { return true }
+        if publicIPv4 == false || astrill.isProblem { return true }
         if case .stopped(backend: "Stopped") = tailscale { return false }
         if case .failed = probe { return true }
         if case .running(false, _, _) = tailscale { return true }

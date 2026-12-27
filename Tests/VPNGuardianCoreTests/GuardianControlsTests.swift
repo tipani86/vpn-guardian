@@ -57,6 +57,18 @@ final class GuardianControlsTests: XCTestCase {
         XCTAssertEqual(MonitorCadence.interval(stopped, recovering: false), MonitorCadence.healthy)
     }
 
+    func testStoppedTailscaleDoesNotMaskAstrillOutage() {
+        let outage = controlSnap(.missing, route: .notApplicable,
+                                 tailscale: .stopped(backend: "Stopped"), publicIPv4: nil)
+        XCTAssertTrue(outage.isFailing)
+        XCTAssertEqual(MonitorCadence.interval(outage, recovering: false), MonitorCadence.recovery)
+        var notices = FailureNotice()
+        for t in [0.0, 30.0, 60.0] {
+            XCTAssertNil(notices.record(failing: outage.isFailing, healthy: outage.isHealthy, now: t))
+        }
+        XCTAssertEqual(notices.record(failing: outage.isFailing, healthy: outage.isHealthy, now: 120), .failure)
+    }
+
     func testPauseResumesAtItsPersistedEnd() {
         let t0 = Date(timeIntervalSince1970: 1_000)
         let until = PauseSchedule.until(300, from: t0)
