@@ -10,6 +10,8 @@ public enum SessionCheckResult: Equatable, Sendable {
     /// Facts were fed to RecoveryPolicy; no action is due.
     case observed
     case routeRepair(RouteRepairOutcome)
+    /// The helper removed a stray physical 100.64/10 row; `reconnected` when Tailscale then needed down/up.
+    case prefixReclaimed(reconnected: Bool)
     case reconnected
     case reconnectSkipped(String)
     case reconnectFailed(String)
@@ -34,6 +36,8 @@ public actor SessionRepairCoordinator {
     public static let restoreWindow = 120.0
     /// Minimum spacing between disconnects, automatic or confirmed manual; checked before a manual one.
     public static let manualReconnectInterval = 120.0
+    /// How long a reconnect owed after our own prefix deletion waits for connectivity to return.
+    public static let deferredReconnectWindow = 600.0
 
     private struct PendingRestore {
         let network: String
@@ -44,6 +48,7 @@ public actor SessionRepairCoordinator {
 
     private let run: CommandRunner
     private let requestRouteRepair: RouteRepairRequest
+    private let requestPrefixRepair: RouteRepairRequest
     private let readInterfaces: @Sendable () -> [String: [String]]
     private let clock: @Sendable () -> Double
     private var policy = RecoveryPolicy()
@@ -51,9 +56,13 @@ public actor SessionRepairCoordinator {
     private var paused = false
     private var checking = false
     private var pending: PendingRestore?
+    /// We deleted the stray row but could not yet let Tailscale reinstall its route (no verified connectivity).
+    private var deferredReconnect: (network: String, deadline: Double)?
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
     private var lastDisconnectAt = -Double.infinity
+    /// The network on which an offline Tailscale (Astrill off) was already reconnected once; cleared once it is online.
+    private var offlineReconnectNetwork: String?
     private let reconnecting = Flag()
 
     /// True while `tailscale down` or a restoring `up` runs: quitting then could leave Tailscale stopped.
@@ -63,12 +72,14 @@ public actor SessionRepairCoordinator {
     public var hasPendingRestore: Bool { pending != nil }
 
     /// `requestRouteRepair` is meant for `PrivilegedRepairClient().repair()`, which reaches the root helper's
-    /// no-argument `GatewayRouteRepair.repair()`.
+    /// no-argument `GatewayRouteRepair.repair()`; `requestPrefixRepair` for `.reclaimTailscalePrefix()`.
     public init(requestRouteRepair: @escaping RouteRepairRequest,
+                requestPrefixRepair: @escaping RouteRepairRequest = { .unavailable("not configured") },
                 run: @escaping CommandRunner = GuardedCommands.system,
                 interfaces: @escaping @Sendable () -> [String: [String]] = { Interfaces.ipv4ByName() },
                 clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.requestRouteRepair = requestRouteRepair
+        self.requestPrefixRepair = requestPrefixRepair
         self.run = run
         self.readInterfaces = interfaces
         self.clock = clock
@@ -87,9 +98,16 @@ public actor SessionRepairCoordinator {
         return true
     }
 
+    /// Any check that sees Tailscale online, including the app's own read-only ones while the coordinator is idle,
+    /// ends the offline episode, so a later one on the same network may be reconnected again.
+    public func noteTailscaleState(_ state: TailscaleState) {
+        if case .running(online: true, _, _) = state { offlineReconnectNetwork = nil }
+    }
+
     /// Manual stop: forget any pending restore so no further `up` is attempted.
     public func cancelPendingRestore() {
         pending = nil
+        deferredReconnect = nil
         restoreEpoch += 1
     }
 
@@ -106,8 +124,11 @@ public actor SessionRepairCoordinator {
         if observation.network != network {
             policy.resetStability() // new gateway or physical network: rebuild evidence, keep cooldowns
             network = observation.network
+            offlineReconnectNetwork = nil
         }
+        noteTailscaleState(observation.snapshot.tailscale)
         if let restored = await retryRestore(observation) { return restored }
+        if repairs, let finished = await finishDeferredReconnect(observation) { return finished }
         guard repairs else { return .observed }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
         case nil: return .observed
@@ -137,6 +158,9 @@ public actor SessionRepairCoordinator {
             facts.astrillIdentityConfirmed = true
             facts.noConflictingGateway = true
             if facts.tailscaleIntentOn { facts.tunnelPublicIPv4ProbeOK = await inspector.publicProbe(target.tunnel) }
+        } else if facts.tailscaleIntentOn, snapshot.astrill == .off,
+                  let physical = Self.physicalDefault(routes) {
+            facts.directPublicIPv4ProbeOK = await inspector.directProbe(physical)
         }
         if let ts = snapshot.tailscaleInterface {
             facts.fullPrefixConflict = routes.contains { !$0.isScoped && $0.cidr == .tailscaleCGNAT && $0.netif != ts }
@@ -145,6 +169,13 @@ public actor SessionRepairCoordinator {
             .map { "\($0.gateway)@\($0.netif)=\((interfaces[$0.netif] ?? []).sorted())" }.sorted()
         let astrillKey = a.check.target.map { "\($0.gateway)@\($0.tunnel)" } ?? "-"
         return Observation(snapshot: snapshot, facts: facts, network: ([astrillKey] + physical).joined(separator: "|"), intent: intent)
+    }
+
+    /// The one unscoped default route's interface, when it is not a tunnel (an exit node, for example, is not physical).
+    static func physicalDefault(_ routes: [Route]) -> String? {
+        let defaults = routes.filter { !$0.isScoped && $0.destination == "default" }
+        guard defaults.count == 1, let iface = defaults.first?.netif, !isTunnel(iface) else { return nil }
+        return iface
     }
 
     private struct Prefs: Decodable {
@@ -162,19 +193,83 @@ public actor SessionRepairCoordinator {
         let epoch = restoreEpoch
         let fresh = await observe()
         if let stop = interruption() { return stop }
-        // Evidence only accrues while Running, so this also refuses Stopped.
-        guard epoch == restoreEpoch, fresh.network == decided.network,
-              fresh.snapshot.tailscaleInterface == decided.snapshot.tailscaleInterface,
-              fresh.snapshot.tailscaleRoute == decided.snapshot.tailscaleRoute,
-              RecoveryPolicy.supports(.reconnectTailscale, snapshot: fresh.snapshot, facts: fresh.facts) else {
-            return .reconnectSkipped("conditions changed before disconnect")
+        guard stillSupported(fresh, decided, epoch) else { return .reconnectSkipped("conditions changed before disconnect") }
+        // A network that blocks Tailscale (often why Astrill is used) keeps it offline: one try per network, not a loop.
+        if case .running(online: false, _, _) = fresh.snapshot.tailscale, case .viaTunnel = fresh.snapshot.tailscaleRoute {
+            guard offlineReconnectNetwork != decided.network else {
+                return .reconnectSkipped("Tailscale stayed offline after a reconnect on this network")
+            }
+            offlineReconnectNetwork = decided.network
+        }
+        // A static row via the physical gateway survives down/up, so have the helper remove just that row first.
+        // Refused or unavailable falls back to the plain reconnect (e.g. a hotspot's on-link /10).
+        if case .physicalConflict = fresh.snapshot.tailscaleRoute, fresh.facts.fullPrefixConflict {
+            let outcome = await requestPrefixRepair()
+            let after = await observe()
+            // The helper request can take minutes: pause, a user stop or a network change since then all win.
+            if let stop = interruption() { return outcome == .repaired ? .prefixReclaimed(reconnected: false) : stop }
+            // A busy or rate-limited helper says nothing about the row; down/up cannot remove it, so try again later.
+            if outcome == HelperReply.busy.outcome || outcome == HelperReply.rateLimited.outcome {
+                return .reconnectSkipped("route helper busy; will retry")
+            }
+            guard outcome == .repaired else {
+                guard stillSupported(after, decided, epoch) else { return .reconnectSkipped("conditions changed before disconnect") }
+                return await disconnectAndRestore(network: decided.network, epoch: epoch)
+            }
+            if case .viaTunnel = after.snapshot.tailscaleRoute { return .prefixReclaimed(reconnected: false) }
+            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on.
+            guard epoch == restoreEpoch, after.network == decided.network,
+                  after.snapshot.tailscale.isRunning, after.facts.tailscaleIntentOn else {
+                return .prefixReclaimed(reconnected: false)
+            }
+            // Never stop Tailscale during an outage; later checks finish this once the internet is back.
+            guard Self.connectivityVerified(after) else {
+                deferredReconnect = (decided.network, clock() + Self.deferredReconnectWindow)
+                return .prefixReclaimed(reconnected: false)
+            }
+            let result = await disconnectAndRestore(network: decided.network, epoch: epoch)
+            return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
         }
         return await disconnectAndRestore(network: decided.network, epoch: epoch)
     }
 
+    /// Finishes a reconnect owed after our own deletion: same network, within the window, Tailscale still running with
+    /// its intent on and still without any 100.64/10 route, and connectivity verified again. Otherwise waits or drops it.
+    private func finishDeferredReconnect(_ o: Observation) async -> SessionCheckResult? {
+        guard let owed = deferredReconnect else { return nil }
+        guard o.network == owed.network, clock() < owed.deadline, o.snapshot.tailscaleRoute == .missing,
+              o.snapshot.tailscale.isRunning, o.facts.tailscaleIntentOn else {
+            deferredReconnect = nil
+            return nil
+        }
+        guard Self.connectivityVerified(o) else { return nil }
+        deferredReconnect = nil
+        policy.noteReconnect(at: clock())
+        let result = await disconnectAndRestore(network: owed.network, epoch: restoreEpoch)
+        return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
+    }
+
+    /// Public IPv4 works the way traffic currently leaves: through a verified healthy Astrill, or directly with it off.
+    private static func connectivityVerified(_ o: Observation) -> Bool {
+        let f = o.facts
+        if case .healthy = o.snapshot.astrill {
+            return f.astrillIdentityConfirmed && f.tunnelPublicIPv4ProbeOK && f.noConflictingGateway
+        }
+        return o.snapshot.astrill == .off && f.directPublicIPv4ProbeOK
+    }
+
+    /// The same evidence as when the policy decided, on the same network, with no restore dropped in between.
+    /// Evidence only accrues while Running with the saved intent on, so this also refuses Stopped or a user stop.
+    private func stillSupported(_ o: Observation, _ decided: Observation, _ epoch: Int) -> Bool {
+        epoch == restoreEpoch && o.network == decided.network
+            && o.snapshot.tailscaleInterface == decided.snapshot.tailscaleInterface
+            && o.snapshot.tailscaleRoute == decided.snapshot.tailscaleRoute
+            && RecoveryPolicy.supports(.reconnectTailscale, snapshot: o.snapshot, facts: o.facts)
+    }
+
     /// The confirmed manual reconnect: the same guarded down/up, gated on one fresh observation (Tailscale running
-    /// with saved intent on, Astrill identified, its host route healthy and the tunnel's public probe passing)
-    /// instead of conflict evidence. Shares the rate limit and RecoveryPolicy's cooldown with automatic reconnects.
+    /// with saved intent on, and either Astrill identified, its host route healthy and the tunnel's public probe
+    /// passing, or Astrill off and the direct public probe passing) instead of conflict evidence. Shares the rate limit and RecoveryPolicy's cooldown with automatic reconnects.
     public func reconnectNow() async -> SessionCheckResult {
         guard geteuid() != 0 else { return .notUserSession }
         guard !checking else { return .busy }
@@ -189,9 +284,8 @@ public actor SessionRepairCoordinator {
         let o = await observe()
         if let stop = interruption() { return stop }
         let f = o.facts
-        guard epoch == restoreEpoch, case .healthy = o.snapshot.astrill, o.snapshot.tailscale.isRunning,
-              f.tailscaleIntentOn, f.astrillIdentityConfirmed, f.tunnelPublicIPv4ProbeOK, f.noConflictingGateway else {
-            return .reconnectSkipped("needs Tailscale running with its saved intent on and Astrill verified healthy")
+        guard epoch == restoreEpoch, Self.connectivityVerified(o), o.snapshot.tailscale.isRunning, f.tailscaleIntentOn else {
+            return .reconnectSkipped("needs Tailscale running with its saved intent on, and Astrill verified healthy or off")
         }
         policy.noteReconnect(at: clock())
         return await disconnectAndRestore(network: o.network, epoch: epoch)

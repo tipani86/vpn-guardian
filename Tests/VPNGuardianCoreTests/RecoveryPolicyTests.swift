@@ -43,6 +43,32 @@ final class RecoveryPolicyTests: XCTestCase {
         }
     }
 
+    func testAstrillOffReconnectsAnOfflineTailscaleOnlyWhenTheInternetIsReachable() {
+        let offline = snap(.off, .running(online: false, healthCount: 1, ipv4: nil))
+        var direct = SafetyFacts(tailscaleIntentOn: true)
+        direct.directPublicIPv4ProbeOK = true
+        var p = RecoveryPolicy()
+        XCTAssertEqual(drive(&p, every10s(0, 30), offline, direct), [20: .reconnectTailscale])
+        XCTAssertTrue(RecoveryPolicy.supports(.reconnectTailscale, snapshot: offline, facts: direct))
+
+        var noIntent = direct
+        noIntent.tailscaleIntentOn = false
+        for (s, f) in [(offline, SafetyFacts(tailscaleIntentOn: true)), // internet not reachable directly
+                       (offline, noIntent),
+                       (snap(.off), direct),                             // online: nothing to fix
+                       (snap(.missing, .running(online: false, healthCount: 1, ipv4: nil)), direct), // VPN still up
+                       (snap(.off, .running(online: true, healthCount: 0, ipv4: nil), .physicalConflict(interface: "en0")), direct)] {
+            var q = RecoveryPolicy()
+            XCTAssertEqual(drive(&q, every10s(0, 600), s, f), [:])
+        }
+        // A hotspot holding the whole /10 while Astrill is off.
+        var full = direct
+        full.fullPrefixConflict = true
+        var r = RecoveryPolicy()
+        let hotspot = snap(.off, .running(online: true, healthCount: 0, ipv4: nil), .physicalConflict(interface: "en0"))
+        XCTAssertEqual(drive(&r, every10s(0, 30), hotspot, full), [20: .reconnectTailscale])
+    }
+
     func testGatewayRepairNeedsStableEvidence() {
         var p = RecoveryPolicy()
         XCTAssertNil(p.decide(now: 0, observedAt: 0, snapshot: gatewayMissing, facts: safe))

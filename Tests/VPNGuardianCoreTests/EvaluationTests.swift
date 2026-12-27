@@ -160,7 +160,26 @@ final class EvaluationTests: XCTestCase {
         XCTAssertEqual(noRoutes.overall, .unavailable)
     }
 
+    func testAstrillOffIsNotAProblemAndTailscaleIsJudgedAlone() {
+        let direct = table(baseRows + ["default 192.168.1.1 UGScg en0"] + tailscaleRows)
+        let noVPN = interfaces.filter { $0.key != "utun4" }
+        let off = Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: noVPN)
+        XCTAssertEqual(off.astrill, .off)
+        XCTAssertEqual(off.tailscaleRoute, .viaTunnel(interface: "utun3"))
+        XCTAssertEqual(off.overall, .routesHealthy)
+        XCTAssertFalse(off.isFailing)
+        XCTAssertEqual(off.publicIPv4Summary, "Not checked (Astrill off)")
+
+        let offline = Evaluator.evaluate(netstat: direct, tailscale: .running(online: false, healthCount: 0, ipv4: "100.101.102.103"),
+                                         interfaces: noVPN)
+        XCTAssertEqual(offline.overall, .attention)
+        XCTAssertTrue(offline.isFailing)
+        // Another VPN's tunnel address (any range outside 100.64/10) without split routes stays a problem.
+        XCTAssertEqual(Evaluator.evaluate(netstat: direct, tailscale: running, interfaces: interfaces).astrill, .missing)
+    }
+
     func testMissingAndAmbiguous() {
+        // A VPN tunnel address without split defaults: connected but routes lost.
         let missing = Evaluator.evaluate(netstat: table(baseRows), tailscale: .missing, interfaces: interfaces)
         XCTAssertEqual(missing.astrill, .missing)
         XCTAssertEqual(missing.tailscaleRoute, .notApplicable)
