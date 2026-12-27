@@ -52,7 +52,8 @@ public actor SessionRepairCoordinator {
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
 
-    /// `requestRouteRepair` will be wired to the privileged helper's no-argument `GatewayRouteRepair.repair()`.
+    /// `requestRouteRepair` is meant for `PrivilegedRepairClient().repair()`, which reaches the root helper's
+    /// no-argument `GatewayRouteRepair.repair()`.
     public init(requestRouteRepair: @escaping RouteRepairRequest,
                 run: @escaping CommandRunner = GuardedCommands.system,
                 interfaces: @escaping @Sendable () -> [String: [String]] = { Interfaces.ipv4ByName() },

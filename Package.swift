@@ -7,10 +7,12 @@ let package = Package(
     products: [
         .library(name: "VPNGuardianCore", targets: ["VPNGuardianCore"]),
         .executable(name: "VPNGuardian", targets: ["VPNGuardian"]),
+        .executable(name: "VPNGuardianHelper", targets: ["VPNGuardianHelper"]),
     ],
     targets: [
         .target(name: "VPNGuardianCore"),
         .executableTarget(name: "VPNGuardian", dependencies: ["VPNGuardianCore"]),
+        .executableTarget(name: "VPNGuardianHelper", dependencies: ["VPNGuardianCore"]),
         .testTarget(name: "VPNGuardianCoreTests", dependencies: ["VPNGuardianCore"]),
     ]
 )
