@@ -64,6 +64,26 @@ final class OnboardingTests: XCTestCase {
         XCTAssertTrue(MaintenanceContract.Reply.changed.message(for: .enable).contains("never restarts Tailscale"))
     }
 
+    func testRevertAndUninstallRepliesAreStrictPerCommand() {
+        XCTAssertEqual(MaintenanceContract.appleScript(.uninstallRevert),
+                       "do shell script \"/Library/PrivilegedHelperTools/local.vpnguardian.maintenance uninstall-revert\" with administrator privileges")
+        XCTAssertEqual(MaintenanceContract.Command.uninstall.rawValue, "uninstall")
+        XCTAssertEqual(MaintenanceContract.Command.revert.rawValue, "binding-revert")
+        XCTAssertEqual(MaintenanceContract.offlineUninstall, "sudo /Library/PrivilegedHelperTools/local.vpnguardian.maintenance uninstall")
+        XCTAssertEqual(MaintenanceContract.parse("reverted\n", for: .revert), .reverted)
+        XCTAssertEqual(MaintenanceContract.parse("kept", for: .revert), .kept)
+        XCTAssertEqual(MaintenanceContract.parse("removed", for: .uninstall), .removed)
+        XCTAssertEqual(MaintenanceContract.parse("partial", for: .uninstallRevert), .partial)
+        XCTAssertEqual(MaintenanceContract.parse("kept", for: .uninstallRevert), .kept)
+        XCTAssertEqual(MaintenanceContract.parse("kept", for: .uninstall), .unavailable) // plain uninstall never reverts
+        XCTAssertEqual(MaintenanceContract.parse("reverted", for: .status), .unavailable)
+        XCTAssertEqual(MaintenanceContract.parse("removed", for: .enable), .unavailable)
+        XCTAssertEqual(MaintenanceContract.parse("changed", for: .revert), .unavailable)
+        XCTAssertTrue(MaintenanceContract.Command.uninstallRevert.isUninstall)
+        XCTAssertFalse(MaintenanceContract.Command.revert.isUninstall)
+        XCTAssertTrue(MaintenanceContract.Reply.unavailable.message(for: .uninstall).contains("may not have been removed"))
+    }
+
     func testMaintenanceUtilityMustBeRootOwnedAndNotWritable() {
         func attrs(_ owner: Int, _ mode: Int, _ type: FileAttributeType = .typeRegular) -> [FileAttributeKey: Any] {
             [.type: type, .ownerAccountID: NSNumber(value: owner), .posixPermissions: NSNumber(value: mode)]
