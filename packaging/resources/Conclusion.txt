@@ -1,0 +1,7 @@
+VPN Guardian is installed.
+
+Open VPN Guardian from /Applications when you want it. The installer did not start it, add it to login items, or change its settings.
+
+The route-repair helper is registered but not running. launchd starts it only when VPN Guardian, running as the authorized user, requests a gateway-route repair.
+
+To remove only the helper, run scripts/helper-uninstall.sh from the VPN Guardian source. To remove the app, quit it and move VPN Guardian.app to the Trash.

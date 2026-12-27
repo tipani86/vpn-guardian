@@ -1,0 +1,20 @@
+VPN Guardian
+
+This package installs:
+
+- VPN Guardian.app in /Applications. It is a status-bar app and is not opened by the installer.
+
+- The optional route-repair helper, /Library/PrivilegedHelperTools/local.vpnguardian.helper, registered with launchd as an on-demand LaunchDaemon. It does not run at startup or in the background: launchd starts it only when VPN Guardian asks for a gateway-route repair, and it accepts requests from one user account only.
+
+Which account the helper serves:
+
+- A new install authorizes the user logged in at this Mac's screen (not the account that ran sudo or the installer).
+- An upgrade keeps the account already authorized by an existing helper, including one installed with scripts/helper-install.sh.
+
+Before you continue:
+
+- Quit VPN Guardian.
+- Be logged in at this Mac's screen; installing from the login window is refused.
+- Install to the startup disk. Other disks, downgrades, and anything at the install locations that is not VPN Guardian's are refused before any change is made.
+
+The installer does not change DNS, Tailscale, network settings, login items or your VPN Guardian settings.
