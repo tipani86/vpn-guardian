@@ -36,6 +36,8 @@ public actor SessionRepairCoordinator {
     public static let restoreWindow = 120.0
     /// Minimum spacing between disconnects, automatic or confirmed manual; checked before a manual one.
     public static let manualReconnectInterval = 120.0
+    /// How long a reconnect owed after our own prefix deletion waits for connectivity to return.
+    public static let deferredReconnectWindow = 600.0
 
     private struct PendingRestore {
         let network: String
@@ -54,6 +56,8 @@ public actor SessionRepairCoordinator {
     private var paused = false
     private var checking = false
     private var pending: PendingRestore?
+    /// We deleted the stray row but could not yet let Tailscale reinstall its route (no verified connectivity).
+    private var deferredReconnect: (network: String, deadline: Double)?
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
     private var lastDisconnectAt = -Double.infinity
@@ -103,6 +107,7 @@ public actor SessionRepairCoordinator {
     /// Manual stop: forget any pending restore so no further `up` is attempted.
     public func cancelPendingRestore() {
         pending = nil
+        deferredReconnect = nil
         restoreEpoch += 1
     }
 
@@ -123,6 +128,7 @@ public actor SessionRepairCoordinator {
         }
         noteTailscaleState(observation.snapshot.tailscale)
         if let restored = await retryRestore(observation) { return restored }
+        if repairs, let finished = await finishDeferredReconnect(observation) { return finished }
         guard repairs else { return .observed }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
         case nil: return .observed
@@ -211,16 +217,36 @@ public actor SessionRepairCoordinator {
                 return await disconnectAndRestore(network: decided.network, epoch: epoch)
             }
             if case .viaTunnel = after.snapshot.tailscaleRoute { return .prefixReclaimed(reconnected: false) }
-            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on, and
-            // with fresh proof the internet is reachable, so an outage during the helper request never stops it.
-            guard epoch == restoreEpoch, after.network == decided.network, Self.connectivityVerified(after),
+            // Tailscale re-installs its own route on `up`; only while it is still running with its intent on.
+            guard epoch == restoreEpoch, after.network == decided.network,
                   after.snapshot.tailscale.isRunning, after.facts.tailscaleIntentOn else {
+                return .prefixReclaimed(reconnected: false)
+            }
+            // Never stop Tailscale during an outage; later checks finish this once the internet is back.
+            guard Self.connectivityVerified(after) else {
+                deferredReconnect = (decided.network, clock() + Self.deferredReconnectWindow)
                 return .prefixReclaimed(reconnected: false)
             }
             let result = await disconnectAndRestore(network: decided.network, epoch: epoch)
             return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
         }
         return await disconnectAndRestore(network: decided.network, epoch: epoch)
+    }
+
+    /// Finishes a reconnect owed after our own deletion: same network, within the window, Tailscale still running with
+    /// its intent on and still without any 100.64/10 route, and connectivity verified again. Otherwise waits or drops it.
+    private func finishDeferredReconnect(_ o: Observation) async -> SessionCheckResult? {
+        guard let owed = deferredReconnect else { return nil }
+        guard o.network == owed.network, clock() < owed.deadline, o.snapshot.tailscaleRoute == .missing,
+              o.snapshot.tailscale.isRunning, o.facts.tailscaleIntentOn else {
+            deferredReconnect = nil
+            return nil
+        }
+        guard Self.connectivityVerified(o) else { return nil }
+        deferredReconnect = nil
+        policy.noteReconnect(at: clock())
+        let result = await disconnectAndRestore(network: owed.network, epoch: restoreEpoch)
+        return result == .reconnected ? .prefixReclaimed(reconnected: true) : result
     }
 
     /// Public IPv4 works the way traffic currently leaves: through a verified healthy Astrill, or directly with it off.

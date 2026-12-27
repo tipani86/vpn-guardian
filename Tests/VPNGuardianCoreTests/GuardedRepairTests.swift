@@ -240,6 +240,31 @@ final class GuardedRepairTests: XCTestCase {
         let offline = await checks(c3, clock3, at: [0, 10, 20])
         XCTAssertEqual(offline, [.observed, .observed, .prefixReclaimed(reconnected: false)])
         XCTAssertEqual(outage.count(downKey) + outage.count(upKey), 0)
+        // Still down: keep waiting. Back up on the same network: the owed reconnect finishes the repair.
+        let waiting = await checks(c3, clock3, at: [30, 40])
+        XCTAssertEqual(waiting, [.observed, .observed])
+        XCTAssertEqual(outage.count(downKey), 0)
+        outage.set(curlKey, [ok("200")])
+        let finished = await checks(c3, clock3, at: [50])
+        XCTAssertEqual(finished, [.prefixReclaimed(reconnected: true)])
+        XCTAssertEqual(outage.count(downKey), 1)
+        XCTAssertEqual(outage.count(upKey), 1)
+
+        // A pause drops what is owed: no reconnect once connectivity returns.
+        let paused = FakeSystem(netstat: [withStray])
+        let clock4 = Locked(0.0)
+        let c4 = SessionRepairCoordinator(requestRouteRepair: { .repaired }, requestPrefixRepair: {
+            paused.set(netstatKey, [ok(noTailscaleRoute)])
+            paused.set(curlKey, [ProcessOutput(status: 7, stdout: Data())])
+            return .repaired
+        }, run: paused.run, interfaces: { baseInterfaces }, clock: { clock4.value })
+        _ = await checks(c4, clock4, at: [0, 10, 20])
+        await c4.setPaused(true)
+        await c4.setPaused(false)
+        paused.set(curlKey, [ok("200")])
+        let afterPause = await checks(c4, clock4, at: [30, 40])
+        XCTAssertEqual(afterPause, [.observed, .observed])
+        XCTAssertEqual(paused.count(downKey), 0)
 
         // A busy or rate-limited helper does not lead to a down/up that cannot remove the row.
         for reply in [HelperReply.busy, .rateLimited] {
