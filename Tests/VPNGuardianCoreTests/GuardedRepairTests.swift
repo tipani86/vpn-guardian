@@ -288,6 +288,14 @@ final class GuardedRepairTests: XCTestCase {
         XCTAssertTrue(later.contains(.reconnectSkipped("Tailscale stayed offline after a reconnect on this network")))
         XCTAssertEqual(s.count(downKey), 1)
 
+        // Online again, seen only by the app's own read-only check (the coordinator is idle while healthy), then a
+        // new offline episode on the same network: it is reconnected again.
+        await c.noteTailscaleState(.running(online: true, healthCount: 0, ipv4: "100.101.102.103"))
+        s.set(statusKey, Array(repeating: ok(offline), count: 4) + [ok(stoppedJSON)])
+        let again = await checks(c, clock, at: [1600, 1610, 1620])
+        XCTAssertEqual(again, [.observed, .observed, .reconnected])
+        XCTAssertEqual(s.count(downKey), 2)
+
         // Without the internet reachable directly, Tailscale is left alone.
         let unreachable = FakeSystem(netstat: [direct], status: [offline])
         unreachable.set(directCurl, [ProcessOutput(status: 7, stdout: Data())])

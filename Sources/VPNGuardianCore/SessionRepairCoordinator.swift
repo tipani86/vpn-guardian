@@ -94,6 +94,12 @@ public actor SessionRepairCoordinator {
         return true
     }
 
+    /// Any check that sees Tailscale online, including the app's own read-only ones while the coordinator is idle,
+    /// ends the offline episode, so a later one on the same network may be reconnected again.
+    public func noteTailscaleState(_ state: TailscaleState) {
+        if case .running(online: true, _, _) = state { offlineReconnectNetwork = nil }
+    }
+
     /// Manual stop: forget any pending restore so no further `up` is attempted.
     public func cancelPendingRestore() {
         pending = nil
@@ -115,7 +121,7 @@ public actor SessionRepairCoordinator {
             network = observation.network
             offlineReconnectNetwork = nil
         }
-        if case .running(online: true, _, _) = observation.snapshot.tailscale { offlineReconnectNetwork = nil }
+        noteTailscaleState(observation.snapshot.tailscale)
         if let restored = await retryRestore(observation) { return restored }
         guard repairs else { return .observed }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
