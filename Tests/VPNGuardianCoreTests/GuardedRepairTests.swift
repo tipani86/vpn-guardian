@@ -106,6 +106,18 @@ private func checks(_ c: SessionRepairCoordinator, _ clock: Locked<Double>, at t
 
 private func runningThenStopped(_ running: Int) -> [String] { Array(repeating: runningJSON, count: running) + [stoppedJSON] }
 private let tenMinutes = Array(stride(from: 0.0, to: 600, by: 10))
+private let failed = ProcessOutput(status: 1, stdout: Data())
+
+/// Conflict until our reconnect at t=20, whose first `up` fails; then Tailscale reports `status`/`prefs` (last repeats).
+private func failedRestore(status: [String] = [stoppedJSON], prefs: [String] = [intentOff],
+                           ups: [ProcessOutput] = [failed]) -> FakeSystem {
+    let s = FakeSystem(netstat: [conflictRoutes], status: Array(repeating: runningJSON, count: 4) + status,
+                       prefs: Array(repeating: intentOn, count: 4) + prefs)
+    s.set(upKey, ups)
+    return s
+}
+private let pendingThenIdle: [SessionCheckResult] = [.observed, .observed, .reconnectFailed("restore pending"),
+                                                     .observed, .observed, .observed]
 
 final class GuardedRepairTests: XCTestCase {
     func testRouteRepairAddsOnlyTheMissingHostRouteAndVerifies() async {
@@ -288,6 +300,89 @@ final class GuardedRepairTests: XCTestCase {
             XCTAssertEqual(s.count(downKey), 1)
             XCTAssertEqual(s.count(upKey), ups)
         }
+    }
+
+    func testFailedRestoreRetriesOnlyUpWithBackoffUntilItSucceeds() async {
+        let s = failedRestore(ups: [failed, failed, ok("")])
+        let clock = Locked(0.0)
+        let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20, 25, 30, 40, 50, 60])
+        // Claimed at 20; retries due at 30 (+10s) and 50 (+20s).
+        XCTAssertEqual(results, [.observed, .observed, .reconnectFailed("restore pending"), .observed,
+                                 .reconnectFailed("restore pending"), .observed, .reconnected, .observed])
+        XCTAssertEqual(s.count(downKey), 1)
+        XCTAssertEqual(s.count(upKey), 3)
+    }
+
+    func testFailedRestoreIsBoundedByAttemptsExpiryAndConfirmation() async {
+        let s = failedRestore()
+        let clock = Locked(0.0)
+        let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20, 30, 50, 90, 130, 170])
+        XCTAssertEqual(results, [.observed, .observed, .reconnectFailed("restore pending"), .reconnectFailed("restore pending"),
+                                 .reconnectFailed("restore pending"), .reconnectFailed("reconnect not confirmed"), .observed, .observed])
+        XCTAssertEqual(s.count(upKey), 4) // the first up plus three retries
+        XCTAssertEqual(s.count(downKey), 1)
+
+        let late = failedRestore()
+        let clock2 = Locked(0.0)
+        let expired = await checks(coordinator(late, clock: clock2), clock2, at: [0, 10, 20, 140, 200])
+        XCTAssertEqual(expired, [.observed, .observed, .reconnectFailed("restore pending"), .observed, .observed])
+        XCTAssertEqual(late.count(upKey), 1)
+
+        // Running right after the failed up: not our stop, so nothing is claimed.
+        let raced = failedRestore(status: [runningJSON, stoppedJSON])
+        let clock3 = Locked(0.0)
+        let unclaimed = await checks(coordinator(raced, clock: clock3), clock3, at: [0, 10, 20, 30, 50])
+        XCTAssertEqual(unclaimed, [.observed, .observed, .reconnectFailed("reconnect not confirmed"), .observed, .observed])
+        XCTAssertEqual(raced.count(upKey), 1)
+    }
+
+    func testPauseManualStopCancellationAndOwnerChangesDropPendingRestore() async {
+        let starting = #"{"BackendState":"Starting"}"#
+        let owner: [(String, [String], [String])] = [
+            ("intent on then off", [stoppedJSON], [intentOff, intentOn, intentOff]),
+            ("owner reached running", [stoppedJSON, runningJSON, stoppedJSON], [intentOff]),
+            ("backend left Stopped", [stoppedJSON, starting, stoppedJSON], [intentOff]),
+        ]
+        for (name, status, prefs) in owner {
+            let s = failedRestore(status: status, prefs: prefs)
+            let clock = Locked(0.0)
+            let results = await checks(coordinator(s, clock: clock), clock, at: [0, 10, 20, 30, 50, 90])
+            XCTAssertEqual(results, pendingThenIdle, name)
+            XCTAssertEqual(s.count(upKey), 1, name)
+        }
+
+        let interrupts: [(String, (SessionRepairCoordinator) async -> Void)] = [
+            ("pause", { await $0.setPaused(true); await $0.setPaused(false) }),
+            ("manual stop", { await $0.cancelPendingRestore() }),
+            ("cancellation", { c in
+                _ = await Task { () -> SessionCheckResult in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return await c.check()
+                }.value
+            }),
+        ]
+        for (name, interrupt) in interrupts {
+            let s = failedRestore()
+            let clock = Locked(0.0)
+            let c = coordinator(s, clock: clock)
+            var results = await checks(c, clock, at: [0, 10, 20])
+            await interrupt(c)
+            results += await checks(c, clock, at: [30, 50, 90])
+            XCTAssertEqual(results, pendingThenIdle, name)
+            XCTAssertEqual(s.count(upKey), 1, name)
+        }
+    }
+
+    func testNetworkChangeDropsPendingRestore() async {
+        let s = failedRestore()
+        let clock = Locked(0.0), interfaces = Locked(baseInterfaces)
+        let c = coordinator(s, clock: clock, interfaces: interfaces)
+        var results = await checks(c, clock, at: [0, 10, 20])
+        interfaces.value["en0"] = ["10.0.0.20"]
+        results += await checks(c, clock, at: [30, 50, 90])
+        XCTAssertEqual(results, pendingThenIdle)
+        XCTAssertEqual(s.count(upKey), 1)
+        XCTAssertEqual(s.count(downKey), 1)
     }
 
     func testOverlappingChecksAreRejected() async {

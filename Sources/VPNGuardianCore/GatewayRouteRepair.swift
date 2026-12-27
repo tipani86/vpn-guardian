@@ -125,9 +125,8 @@ struct AstrillInspector: Sendable {
         guard let tunnel = RouteAnalysis.astrill(routes).tunnel else {
             return (text, .refused("no unique up split default via a tunnel"))
         }
-        async let ifc = run(GuardedCommands.ifconfig, [tunnel], 5)
-        async let ps = run(GuardedCommands.ps, ["-axo", "comm="], 5)
-        let (i, p) = await (ifc, ps)
+        let i = await run(GuardedCommands.ifconfig, [tunnel], 5)
+        let p = await run(GuardedCommands.ps, ["-axo", "comm="], 5)
         guard i.succeeded, p.succeeded else { return (text, .refused("interface or process list unavailable")) }
         return (text, AstrillInspection.classify(routes, ifconfig: String(decoding: i.stdout, as: UTF8.self),
                                                  ps: String(decoding: p.stdout, as: UTF8.self)))

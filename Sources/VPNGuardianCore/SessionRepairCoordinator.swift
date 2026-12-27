@@ -24,6 +24,20 @@ public actor SessionRepairCoordinator {
         var facts: SafetyFacts
         /// Astrill gateway + physical defaults; held in memory only, never shown.
         var network: String
+        /// Saved WantRunning; nil when unreadable.
+        var intent: Bool?
+    }
+
+    /// Bounds on re-running `up` after our own confirmed `down` was followed by a failed `up`.
+    public static let restoreAttempts = 3
+    public static let restoreBackoff = 10.0 // doubles after each failed retry
+    public static let restoreWindow = 120.0
+
+    private struct PendingRestore {
+        let network: String
+        let deadline: Double
+        var nextAt = 0.0
+        var attempts = 0
     }
 
     private let run: CommandRunner
@@ -34,6 +48,9 @@ public actor SessionRepairCoordinator {
     private var network: String?
     private var paused = false
     private var checking = false
+    private var pending: PendingRestore?
+    /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
+    private var restoreEpoch = 0
 
     /// `requestRouteRepair` will be wired to the privileged helper's no-argument `GatewayRouteRepair.repair()`.
     public init(requestRouteRepair: @escaping RouteRepairRequest,
@@ -48,7 +65,13 @@ public actor SessionRepairCoordinator {
 
     public func setPaused(_ value: Bool) {
         paused = value
-        if value { policy.resetStability() }
+        if value { policy.resetStability(); cancelPendingRestore() }
+    }
+
+    /// Manual stop: forget any pending restore so no further `up` is attempted.
+    public func cancelPendingRestore() {
+        pending = nil
+        restoreEpoch += 1
     }
 
     public func check() async -> SessionCheckResult {
@@ -57,13 +80,14 @@ public actor SessionRepairCoordinator {
         checking = true
         defer { checking = false }
         let observedAt = clock()
-        if let stop = interruption() { policy.resetStability(); return stop }
+        if let stop = interruption() { policy.resetStability(); cancelPendingRestore(); return stop }
         let observation = await observe()
-        if let stop = interruption() { policy.resetStability(); return stop }
+        if let stop = interruption() { policy.resetStability(); cancelPendingRestore(); return stop }
         if observation.network != network {
             policy.resetStability() // new gateway or physical network: rebuild evidence, keep cooldowns
             network = observation.network
         }
+        if let restored = await retryRestore(observation) { return restored }
         switch policy.decide(now: clock(), observedAt: observedAt, snapshot: observation.snapshot, facts: observation.facts) {
         case nil: return .observed
         case .repairGatewayRoute(_)?: return .routeRepair(await requestRouteRepair())
@@ -79,15 +103,15 @@ public actor SessionRepairCoordinator {
     private func observe() async -> Observation {
         let run = self.run, cli = TailscaleStatusParser.cliPath
         let inspector = AstrillInspector(run: run)
-        async let astrill = inspector.inspect()
-        async let status = run(cli, ["status", "--json"], 5)
-        async let prefs = run(cli, ["debug", "prefs"], 5)
-        let (a, s, p) = await (astrill, status, prefs)
+        let a = await inspector.inspect()
+        let p = await run(cli, ["debug", "prefs"], 5)
+        let s = await run(cli, ["status", "--json"], 5)
         let interfaces = readInterfaces()
         let snapshot = Evaluator.evaluate(netstat: a.netstat, tailscale: TailscaleStatusParser.state(from: s),
                                           interfaces: interfaces)
         let routes = a.netstat.map(NetstatParser.parse) ?? []
-        var facts = SafetyFacts(tailscaleIntentOn: Self.wantRunning(p) == true, paused: paused)
+        let intent = Self.wantRunning(p)
+        var facts = SafetyFacts(tailscaleIntentOn: intent == true, paused: paused)
         if let target = a.check.target {
             facts.astrillIdentityConfirmed = true
             facts.noConflictingGateway = true
@@ -99,7 +123,7 @@ public actor SessionRepairCoordinator {
         let physical = routes.filter { !$0.isScoped && $0.destination == "default" }
             .map { "\($0.gateway)@\($0.netif)=\((interfaces[$0.netif] ?? []).sorted())" }.sorted()
         let astrillKey = a.check.target.map { "\($0.gateway)@\($0.tunnel)" } ?? "-"
-        return Observation(snapshot: snapshot, facts: facts, network: ([astrillKey] + physical).joined(separator: "|"))
+        return Observation(snapshot: snapshot, facts: facts, network: ([astrillKey] + physical).joined(separator: "|"), intent: intent)
     }
 
     private struct Prefs: Decodable {
@@ -114,10 +138,13 @@ public actor SessionRepairCoordinator {
     }
 
     private func reconnect(after decided: Observation) async -> SessionCheckResult {
+        let epoch = restoreEpoch
         let fresh = await observe()
         if let stop = interruption() { return stop }
         // Evidence only accrues while Running, so this also refuses Stopped.
-        guard fresh.network == decided.network,
+        guard epoch == restoreEpoch, fresh.network == decided.network,
+              fresh.snapshot.tailscaleInterface == decided.snapshot.tailscaleInterface,
+              fresh.snapshot.tailscaleRoute == decided.snapshot.tailscaleRoute,
               RecoveryPolicy.supports(.reconnectTailscale, snapshot: fresh.snapshot, facts: fresh.facts) else {
             return .reconnectSkipped("conditions changed before disconnect")
         }
@@ -125,15 +152,57 @@ public actor SessionRepairCoordinator {
         let down = await run(cli, ["down"], 15)
         if !down.succeeded {
             guard down.timedOut else { return .reconnectFailed("disconnect rejected") }
-            async let status = run(cli, ["status", "--json"], 5)
-            async let prefs = run(cli, ["debug", "prefs"], 5)
-            let (s, p) = await (status, prefs)
-            guard TailscaleStatusParser.state(from: s) == .stopped(backend: "Stopped") || Self.wantRunning(p) == false else {
+            let ts = await tailscaleNow()
+            guard ts.state == .stopped(backend: "Stopped") || ts.intent == false else {
                 return .reconnectFailed("disconnect not confirmed")
             }
         }
         // Deliberately not gated on pause or cancellation: we stopped it, so restore the saved intent.
-        let up = await run(cli, ["up"], 20)
-        return up.succeeded ? .reconnected : .reconnectFailed("reconnect not confirmed")
+        if await run(cli, ["up"], 20).succeeded { return .reconnected }
+        return await holdRestore(PendingRestore(network: decided.network, deadline: clock() + Self.restoreWindow), epoch: epoch)
+    }
+
+    /// Re-runs only `up`, never `down`, while each check still shows our own stop on the same network.
+    private func retryRestore(_ o: Observation) async -> SessionCheckResult? {
+        guard var restore = pending else { return nil }
+        let now = clock()
+        // Right after our `down`, Stopped with WantRunning false is expected; anything else means the owner,
+        // the backend or the network moved on (intent seen on, then off again, never resumes retries).
+        // shortcut: an owner repeating `tailscale down` while already stopped is indistinguishable from our
+        // own stop and is retried within the bounds; upgrade if Tailscale exposes who changed WantRunning.
+        guard o.network == restore.network, now < restore.deadline, Self.isOwnStop(o.snapshot.tailscale, o.intent) else {
+            pending = nil
+            return nil
+        }
+        guard now >= restore.nextAt else { return nil }
+        pending = nil
+        restore.attempts += 1
+        let epoch = restoreEpoch
+        if await run(TailscaleStatusParser.cliPath, ["up"], 20).succeeded { return .reconnected }
+        return await holdRestore(restore, epoch: epoch)
+    }
+
+    /// After a failed `up`, claims a pending restore only once Tailscale is confirmed still in our own stop.
+    private func holdRestore(_ restore: PendingRestore, epoch: Int) async -> SessionCheckResult {
+        guard restore.attempts < Self.restoreAttempts else { return .reconnectFailed("reconnect not confirmed") }
+        let ts = await tailscaleNow()
+        guard epoch == restoreEpoch, interruption() == nil, Self.isOwnStop(ts.state, ts.intent) else {
+            return .reconnectFailed("reconnect not confirmed")
+        }
+        var next = restore
+        next.nextAt = clock() + Self.restoreBackoff * Double(1 << restore.attempts)
+        pending = next
+        return .reconnectFailed("restore pending")
+    }
+
+    static func isOwnStop(_ state: TailscaleState, _ intent: Bool?) -> Bool {
+        state == .stopped(backend: "Stopped") && intent == false
+    }
+
+    private func tailscaleNow() async -> (state: TailscaleState, intent: Bool?) {
+        let run = self.run, cli = TailscaleStatusParser.cliPath
+        let s = await run(cli, ["status", "--json"], 5)
+        let p = await run(cli, ["debug", "prefs"], 5)
+        return (TailscaleStatusParser.state(from: s), Self.wantRunning(p))
     }
 }
