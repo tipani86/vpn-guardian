@@ -25,7 +25,8 @@ enum VPNGuardianApp {
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory) // status-bar only, also when run outside the .app bundle
-        let controller = StatusController(live: true)
+        let monitorOnly = AppEdition.isMonitorOnly(info: Bundle.main.infoDictionary, bundleID: Bundle.main.bundleIdentifier)
+        let controller = StatusController(live: true, monitorOnly: monitorOnly)
         app.delegate = controller
         controller.start()
         withExtendedLifetime(controller) { app.run() }
@@ -38,13 +39,17 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         static let autoHeal = "AutomaticSelfHealing"
         static let notifications = "FailureNotifications"
         static let pausedUntil = "PausedUntil"
+        static let onboarded = "OnboardingShown"
     }
+    static let monitorLabel = "Monitor-only edition: repairs and administrator actions are off"
     private static let repairChecks = 5
     private static let settle: UInt64 = 10_000_000_000
     private static let activityLimit = 12
 
     /// false: in-memory smoke test with no status item, settings, notifications or commands.
     private let live: Bool
+    /// The standalone ZIP build: no repair, restore, helper or administrator path is reachable, whatever is saved.
+    private let monitorOnly: Bool
     private let defaults: UserDefaults?
     /// The only coordinator in the process; every repair path goes through it.
     private let coordinator: SessionRepairCoordinator
@@ -60,6 +65,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private var loop: Task<Void, Never>?
     private var recovering = false
     private var notice = FailureNotice()
+    private var onboardingDue = false
+    private var onboardingOpen = false
+    /// Last maintenance utility reply this session; memory only.
+    private var binding: MaintenanceContract.Reply?
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .none
@@ -67,10 +76,12 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         return f
     }()
 
-    init(live: Bool) {
+    init(live: Bool, monitorOnly: Bool) {
         self.live = live
+        self.monitorOnly = monitorOnly
         defaults = live ? .standard : nil
-        coordinator = live
+        // Monitor-only never calls the coordinator; it also gets the inert one, so nothing could reach a command.
+        coordinator = live && !monitorOnly
             ? SessionRepairCoordinator(requestRouteRepair: { await PrivilegedRepairClient().repair() })
             : SessionRepairCoordinator(requestRouteRepair: { .unavailable("smoke test") },
                                        run: { _, _, _ in ProcessOutput(status: -1, stdout: Data(), launchFailed: true) },
@@ -83,8 +94,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     // MARK: Settings (persisted only when live)
 
     private var autoHeal: Bool {
-        get { defaults?.bool(forKey: Key.autoHeal) ?? false }
-        set { defaults?.set(newValue, forKey: Key.autoHeal) }
+        get { !monitorOnly && (defaults?.bool(forKey: Key.autoHeal) ?? false) }
+        set { if !monitorOnly { defaults?.set(newValue, forKey: Key.autoHeal) } }
     }
     private var notificationsOn: Bool {
         get { defaults?.bool(forKey: Key.notifications) ?? false }
@@ -106,8 +117,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         item.menu = menu
         statusItem = item
         if !isPaused { pausedUntil = nil } // drop an expired pause from a previous run
+        onboardingDue = bundled && defaults?.bool(forKey: Key.onboarded) != true
         updateButton()
-        Task { helperStatus = await HelperStatus.read() }
+        if !monitorOnly { Task { helperStatus = await HelperStatus.read() } }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -122,6 +134,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         if pausedUntil != nil, !isPaused { resume("Pause ended; monitoring resumed") }
         if !isPaused { beginOperation("Checking…") { await self.refresh(heal: true) } }
         await current?.value
+        if onboardingDue { // after the first check, so it shows observed state; its own task keeps the loop running
+            onboardingDue = false
+            Task { await self.showOnboarding() }
+        }
         return isPaused ? MonitorCadence.recovery : MonitorCadence.interval(snapshot, recovering: recovering)
     }
 
@@ -145,7 +161,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         if snapshot?.overall != s.overall { log(s.overall.title) }
         snapshot = s
-        if heal {
+        if heal, !monitorOnly {
             let auto = autoHeal
             var due = auto && !s.isHealthy
             if !due { due = await coordinator.hasPendingRestore }
@@ -193,11 +209,12 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             if s.publicIPv4 == false || s.astrill.tunnel == nil {
                 guidance = "Public tunnel unavailable. If Astrill is stuck, reconnect it and choose Check Now."
             } else if s.astrill.isProblem {
-                guidance = "The gateway route is missing. Check the route helper and choose Repair Now."
+                guidance = monitorOnly ? "The gateway route is missing. This monitor-only edition does not repair it."
+                                       : "The gateway route is missing. Check the route helper and choose Repair Now."
             } else {
                 guidance = "Check Tailscale and the private endpoint. Public and private access are checked separately."
             }
-            post("VPN Guardian needs attention", guidance + (autoHeal ? "" : " Automatic self-healing is off."))
+            post("VPN Guardian needs attention", guidance + (autoHeal || monitorOnly ? "" : " Automatic self-healing is off."))
         case .recovered?:
             post("VPN routes verified healthy again", s.overall.title)
         case nil:
@@ -239,7 +256,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         let image = NSImage(systemSymbolName: stateSymbol, accessibilityDescription: "VPN Guardian: \(stateTitle)")
         image?.isTemplate = true
         button.image = image
-        button.toolTip = "VPN Guardian — \(stateTitle)\(activity.map { " (\($0.lowercased()))" } ?? "")"
+        button.toolTip = "VPN Guardian\(monitorOnly ? " (monitor-only)" : "") — \(stateTitle)\(activity.map { " (\($0.lowercased()))" } ?? "")"
     }
 
     private func time(_ date: Date) -> String { timeFormatter.string(from: date) }
@@ -249,6 +266,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(info(stateTitle, font: .boldSystemFont(ofSize: NSFont.systemFontSize)))
+        if monitorOnly { menu.addItem(info(Self.monitorLabel, color: .secondaryLabelColor)) }
         let last = snapshot.map { "Last check: \(time($0.date))" } ?? "Last check: not yet"
         menu.addItem(info(last + (activity.map { " · \($0.lowercased())" } ?? ""), color: .secondaryLabelColor))
         if let r = lastRepair { menu.addItem(info("Last repair: \(time(r.date)) · \(r.text)", color: .secondaryLabelColor)) }
@@ -258,18 +276,23 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             section("Tailscale", [s.tailscale.summary, s.tailscaleRoute.summary])
             section("Private endpoint", [s.probe.summary])
         }
-        section("Coverage", ["IPv6: not monitored (coverage unverified)", helperStatus?.summary ?? "Route helper: checking…"])
+        let helperLine = monitorOnly ? AppEdition.helperNotUsed : helperStatus?.summary ?? "Route helper: checking…"
+        section("Coverage", ["IPv6: not monitored (coverage unverified)", helperLine])
 
         let idle = activity == nil, active = idle && !isPaused
         menu.addItem(.separator())
         menu.addItem(action(activity ?? "Check Now", #selector(checkNow), key: "r", enabled: idle))
-        menu.addItem(action("Repair Now…", #selector(repairNow), enabled: active))
-        menu.addItem(action("Reconnect Tailscale…", #selector(reconnectTailscale), enabled: active && canReconnect))
+        if !monitorOnly {
+            menu.addItem(action("Repair Now…", #selector(repairNow), enabled: active))
+            menu.addItem(action("Reconnect Tailscale…", #selector(reconnectTailscale), enabled: active && canReconnect))
+        }
 
         menu.addItem(.separator())
-        let heal = action("Automatic Self-Healing", #selector(toggleAutoHeal))
-        heal.state = autoHeal ? .on : .off
-        menu.addItem(heal)
+        if !monitorOnly {
+            let heal = action("Automatic Self-Healing", #selector(toggleAutoHeal))
+            heal.state = autoHeal ? .on : .off
+            menu.addItem(heal)
+        }
         if isPaused {
             menu.addItem(action("Resume Monitoring", #selector(resumeNow), key: "p"))
         } else {
@@ -303,6 +326,10 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         menu.addItem(login)
         menu.addItem(action("Open Astrill", #selector(openAstrill), enabled: astrillURL != nil))
         menu.addItem(action("Open Tailscale", #selector(openTailscale), enabled: tailscaleURL != nil))
+        if !monitorOnly {
+            menu.addItem(action("Tailscale Route Binding…", #selector(routeBinding), enabled: live && MaintenanceContract.installed))
+        }
+        menu.addItem(action("Welcome & Setup…", #selector(openOnboarding), enabled: !onboardingOpen))
 
         menu.addItem(.separator())
         menu.addItem(info("Monitors only while open; quitting stops checks and repairs", color: .secondaryLabelColor))
@@ -344,12 +371,12 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     @objc private func checkNow() { // read-only: never calls the coordinator
         beginOperation("Checking…") {
             await self.refresh(heal: false)
-            self.helperStatus = await HelperStatus.read()
+            if !self.monitorOnly { self.helperStatus = await HelperStatus.read() }
         }
     }
 
     @objc private func repairNow() {
-        guard confirm("Repair now?", """
+        guard !monitorOnly, confirm("Repair now?", """
             VPN Guardian takes up to \(Self.repairChecks) guarded checks about 15 seconds apart. It acts only on stable, \
             corroborated evidence: it asks the installed helper to re-add a missing Astrill gateway host route, or \
             reconnects Tailscale. Cooldowns still apply, and the result is verified before it is reported.
@@ -370,7 +397,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     @objc private func reconnectTailscale() {
-        guard confirm("Reconnect Tailscale?", """
+        guard !monitorOnly, confirm("Reconnect Tailscale?", """
             VPN Guardian runs “tailscale down”, then “tailscale up”; tailnet connections drop for a few seconds. \
             It proceeds only if Tailscale is running with its saved intent on and Astrill is verified healthy, and at \
             most once every 2 minutes.
@@ -383,6 +410,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     @objc private func toggleAutoHeal() {
+        guard !monitorOnly else { return }
         if autoHeal {
             autoHeal = false
             current?.cancel()
@@ -473,21 +501,29 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         panel.addButton(withTitle: "Save")
         panel.addButton(withTitle: "Cancel")
         while panel.runModal() == .alertFirstButtonReturn {
-            let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard raw.isEmpty || PrivateEndpoint.validate(raw) != nil else {
-                panel.informativeText = "Use https://node.tailnet.ts.net/ with no credentials, query or fragment."
+            guard saveEndpoint(field.stringValue) else {
+                panel.informativeText = Self.endpointHint
                 continue
             }
-            defaults?.set(raw.isEmpty ? nil : raw, forKey: PrivateEndpoint.defaultsKey)
-            if !isPaused { checkNow() }
             return
         }
+    }
+
+    private static let endpointHint = "Use https://node.tailnet.ts.net/ with no credentials, query or fragment."
+
+    /// Blank clears the check; anything else must validate. Returns false and saves nothing when invalid.
+    private func saveEndpoint(_ input: String) -> Bool {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.isEmpty || PrivateEndpoint.validate(raw) != nil else { return false }
+        defaults?.set(raw.isEmpty ? nil : raw, forKey: PrivateEndpoint.defaultsKey)
+        if !isPaused { checkNow() }
+        return true
     }
 
     @objc private func copySummary() {
         guard let s = snapshot else { return }
         var text = s.diagnosticSummary(paused: isPaused)
-        text += "\nAutomatic self-healing: \(autoHeal ? "on" : "off")"
+        text += monitorOnly ? "\nEdition: monitor-only (repairs off)" : "\nAutomatic self-healing: \(autoHeal ? "on" : "off")"
         if let h = helperStatus { text += "\nRoute helper: \(h.summary)" }
         if let r = lastRepair { text += "\nLast repair: \(ISO8601DateFormatter().string(from: r.date)) \(r.text)" }
         NSPasteboard.general.clearContents()
@@ -508,6 +544,128 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private func open(_ url: URL?) {
         guard let url else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Full edition only, on explicit choice: one fixed command through the macOS administrator prompt. Shows a fixed
+    /// message for the reply, never the raw output or error, and never restarts Tailscale or touches routes.
+    @objc private func routeBinding() {
+        guard live, !monitorOnly, MaintenanceContract.installed else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Tailscale route binding"
+        alert.informativeText = """
+            Checks or sets \(MaintenanceContract.setting)=true using the installed maintenance utility. macOS asks for \
+            an administrator password each time. A change applies only after Tailscale restarts; VPN Guardian never \
+            restarts Tailscale and changes no routes.
+            """
+        alert.addButton(withTitle: "Check Status…")
+        alert.addButton(withTitle: "Enable…")
+        alert.addButton(withTitle: "Cancel")
+        let command: MaintenanceContract.Command
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: command = .status
+        case .alertSecondButtonReturn: command = .enable
+        default: return
+        }
+        guard MaintenanceContract.installed else { // re-checked right before prompting
+            return tell("Maintenance utility unavailable", "It is no longer installed as a root-owned file. Nothing was run.")
+        }
+        var error: NSDictionary?
+        let output = NSAppleScript(source: MaintenanceContract.appleScript(command))?.executeAndReturnError(&error).stringValue
+        let reply = MaintenanceContract.parse(error == nil ? output : nil, for: command)
+        binding = reply
+        log("Route binding \(command == .status ? "check" : "enable"): \(reply.rawValue)")
+        tell("Tailscale route binding", reply.message(for: command))
+    }
+
+    // MARK: Onboarding
+
+    @objc private func openOnboarding() { Task { await showOnboarding() } }
+
+    private static let setupWidth: CGFloat = 420
+
+    /// Observed prerequisites plus opt-ins that start off. Nothing changes unless the user selects an option and
+    /// chooses Apply; each then goes through its usual consent path. Already-on settings are shown and left alone.
+    private func showOnboarding() async {
+        guard !onboardingOpen else { return }
+        onboardingOpen = true
+        defer { onboardingOpen = false }
+        defaults?.set(true, forKey: Key.onboarded)
+        let dns = await DNSConfiguration.read()
+        if !monitorOnly, helperStatus == nil { helperStatus = await HelperStatus.read() }
+        let facts = SetupFacts(version: AppEdition.version(info: Bundle.main.infoDictionary), monitorOnly: monitorOnly,
+                               astrillInstalled: astrillURL != nil, tailscaleInstalled: tailscaleURL != nil,
+                               snapshot: snapshot, helper: helperStatus, dnsConfigured: dns,
+                               maintenanceInstalled: MaintenanceContract.installed, binding: binding)
+
+        var rows: [NSView] = [heading("Prerequisites")]
+        for line in facts.lines { rows.append(wrapping(line)) }
+        rows.append(heading("Optional: off unless you select it"))
+        let login = optIn("Launch at login", alreadyOn: loginStatus == .enabled, available: bundled)
+        let notes = optIn("Notify on continued failure", alreadyOn: notificationsOn, available: bundled)
+        let heal = monitorOnly ? nil : optIn("Automatic self-healing (asks you to confirm)", alreadyOn: autoHeal, available: true)
+        rows.append(login)
+        rows.append(notes)
+        if let heal { rows.append(heal) }
+        var field: NSTextField?
+        if endpoint == nil {
+            let f = NSTextField(string: "")
+            f.placeholderString = "Private HTTPS check (optional): https://node.tailnet.ts.net/"
+            f.setAccessibilityLabel("Private HTTPS endpoint, optional")
+            f.widthAnchor.constraint(equalToConstant: Self.setupWidth).isActive = true
+            rows.append(f)
+            field = f
+        } else {
+            rows.append(wrapping("Private HTTPS check: already configured (change it from the menu)"))
+        }
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.setFrameSize(stack.fittingSize)
+
+        let alert = NSAlert()
+        alert.messageText = "Welcome to VPN Guardian"
+        alert.informativeText = "Version \(facts.version)." + (monitorOnly ? " \(Self.monitorLabel)." : "")
+            + " VPN Guardian reports the routing state it observes; it does not guarantee protection."
+            + " Nothing changes until you select an option and choose Apply."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply Selected")
+        alert.addButton(withTitle: "Not Now")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        // Each setting is re-read here, so one turned on meanwhile (menu, loop) is not toggled again.
+        if isSelected(login), loginStatus != .enabled { toggleLogin() }
+        if isSelected(notes), !notificationsOn { toggleNotifications() }
+        if let heal, isSelected(heal), !autoHeal { toggleAutoHeal() }
+        if let field, endpoint == nil, !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty,
+           !saveEndpoint(field.stringValue) {
+            tell("Private HTTPS check not saved", Self.endpointHint)
+        }
+    }
+
+    private func heading(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        return label
+    }
+
+    private func wrapping(_ text: String) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.preferredMaxLayoutWidth = Self.setupWidth
+        label.isSelectable = false
+        return label
+    }
+
+    private func isSelected(_ box: NSButton) -> Bool { box.isEnabled && box.state == .on }
+
+    /// Unchecked unless already on; an already-on setting is shown checked and locked, so Apply cannot turn it off.
+    private func optIn(_ title: String, alreadyOn: Bool, available: Bool) -> NSButton {
+        let box = NSButton(checkboxWithTitle: alreadyOn ? "\(title) (already on)" : title, target: nil, action: nil)
+        box.state = alreadyOn ? .on : .off
+        box.isEnabled = available && !alreadyOn
+        return box
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -542,10 +700,14 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     // MARK: Smoke test
 
-    /// Builds the menu once from synthetic state (documentation-range addresses) and checks its key items.
+    /// Builds the menu once per edition from synthetic state (documentation-range addresses) and checks its key items.
     static func smokeTest() -> Bool {
         _ = NSApplication.shared
-        let c = StatusController(live: false)
+        return smokeTest(monitorOnly: false) && smokeTest(monitorOnly: true)
+    }
+
+    private static func smokeTest(monitorOnly: Bool) -> Bool {
+        let c = StatusController(live: false, monitorOnly: monitorOnly)
         let table = """
             Destination        Gateway            Flags        Netif Expire
             0/1                198.18.0.1         UGSc         utun4
@@ -562,8 +724,12 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         c.log("Synthetic activity")
         c.menuNeedsUpdate(c.menu)
         let titles = Set(c.menu.items.map(\.title))
-        let expected = ["Routes look healthy", "Check Now", "Repair Now…", "Reconnect Tailscale…", "Automatic Self-Healing",
-                        "Pause Monitoring", "Recent Activity", "IPv6: not monitored (coverage unverified)", "Quit VPN Guardian"]
-        return expected.allSatisfy(titles.contains) && c.statusItem == nil && !c.autoHeal
+        let shared = ["Routes look healthy", "Check Now", "Pause Monitoring", "Recent Activity", "Welcome & Setup…",
+                      "IPv6: not monitored (coverage unverified)", "Quit VPN Guardian"]
+        let repairs = ["Repair Now…", "Reconnect Tailscale…", "Automatic Self-Healing", "Tailscale Route Binding…"]
+        let monitor = [monitorLabel, AppEdition.helperNotUsed]
+        let present = shared + (monitorOnly ? monitor : repairs), absent = monitorOnly ? repairs : monitor
+        return present.allSatisfy(titles.contains) && !absent.contains(where: titles.contains)
+            && c.statusItem == nil && !c.autoHeal && !c.onboardingDue
     }
 }
