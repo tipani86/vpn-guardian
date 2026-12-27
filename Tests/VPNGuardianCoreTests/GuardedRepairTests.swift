@@ -313,6 +313,38 @@ final class GuardedRepairTests: XCTestCase {
         XCTAssertEqual(s.count(upKey), 3)
     }
 
+    func testUninstallRefusalPreservesPendingRestoreAndAllowsItsRetry() async {
+        let s = failedRestore(ups: [failed, ok("")])
+        let clock = Locked(0.0)
+        let c = coordinator(s, clock: clock)
+        let initial = await checks(c, clock, at: [0, 10, 20])
+        XCTAssertEqual(initial, [.observed, .observed, .reconnectFailed("restore pending")])
+        let before = s.calls
+        let allowed = await c.prepareForUninstall()
+        let pending = await c.hasPendingRestore
+        XCTAssertFalse(allowed)
+        XCTAssertTrue(pending)
+        XCTAssertEqual(s.calls, before)
+        clock.value = 30
+        let retry = await c.check(repairs: false)
+        XCTAssertEqual(retry, .reconnected) // refusal did not pause or cancel the retry
+        XCTAssertEqual(s.count(downKey), 1)
+        XCTAssertEqual(s.count(upKey), 2)
+    }
+
+    func testUninstallPreparationPausesOnlyAnIdleCoordinator() async {
+        let s = FakeSystem(netstat: [healthyRoutes])
+        let c = coordinator(s, clock: Locked(0.0))
+        let allowed = await c.prepareForUninstall()
+        let paused = await c.check()
+        XCTAssertTrue(allowed)
+        XCTAssertEqual(paused, .paused)
+        XCTAssertEqual(s.calls, [])
+        await c.setPaused(false) // cancelling the administrator prompt allows monitoring to resume
+        let resumed = await c.check()
+        XCTAssertEqual(resumed, .observed)
+    }
+
     func testFailedRestoreIsBoundedByAttemptsExpiryAndConfirmation() async {
         let s = failedRestore()
         let clock = Locked(0.0)
