@@ -393,7 +393,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private var canReconnect: Bool {
         guard let s = snapshot else { return false }
         if case .healthy = s.astrill { return s.tailscale.isRunning }
-        return s.astrill == .off && s.tailscale.isRunning
+        return s.astrill.noSplitDefault && s.tailscale.isRunning
     }
 
     // MARK: Actions
@@ -431,7 +431,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         guard !monitorOnly, confirm("Reconnect Tailscale?", """
             VPN Guardian runs “tailscale down”, then “tailscale up”; tailnet connections drop for a few seconds. \
             It proceeds only if Tailscale is running with its saved intent on and Astrill is either verified healthy or \
-            off with the internet reachable directly, and at most once every 2 minutes.
+            not routing traffic (off or disconnected) with the internet reachable directly, and at most once every 2 \
+            minutes.
             """, "Reconnect") else { return }
         beginOperation("Reconnecting Tailscale…") {
             self.log("Reconnect Tailscale requested")
@@ -453,8 +454,8 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             While routes look unhealthy, VPN Guardian checks every 15 seconds and, only on stable, corroborated \
             evidence, asks the optional helper to re-add a missing Astrill gateway host route or to remove a stray \
             static 100.64/10 route via your router that takes Tailscale's range, or reconnects Tailscale (down, then \
-            up). With Astrill off, it also reconnects Tailscale if Tailscale stays offline while the internet is \
-            reachable directly. Cooldowns and rate limits apply. It works only while this app is open; pausing or \
+            up). While Astrill is off or disconnected, it also reconnects Tailscale once per network if Tailscale stays \
+            offline, keeps health warnings or loses its route while the internet is reachable directly. Cooldowns and rate limits apply. It works only while this app is open; pausing or \
             turning this off stops it.
             """, "Turn On") else { return }
         autoHeal = true

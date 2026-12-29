@@ -4,14 +4,14 @@ VPN Guardian is a native AppKit menu bar app for macOS 13 or later. It runs alon
 
 It reports routing state. It is not a VPN, a kill switch or leak protection, and it guarantees nothing.
 
-## Download (v1.0.1)
+## Download (v1.0.2)
 
-Release page: https://github.com/tipani86/vpn-guardian/releases/tag/v1.0.1
+Release page: https://github.com/tipani86/vpn-guardian/releases/tag/v1.0.2
 
 | Asset | What it is |
 | --- | --- |
-| `VPN-Guardian-1.0.1.pkg` | Installer: the app, the optional route helper and the maintenance utility |
-| `VPN-Guardian-1.0.1.zip` | The app alone, as a **monitor-only** edition |
+| `VPN-Guardian-1.0.2.pkg` | Installer: the app, the optional route helper and the maintenance utility |
+| `VPN-Guardian-1.0.2.zip` | The app alone, as a **monitor-only** edition |
 | `SHA256SUMS` | SHA-256 checksums for both files |
 
 **The release files are built for one architecture (the build Mac's), not universal; v1.0.0 was Intel (x86_64) only.** On Apple Silicon, build from source on that Mac (see [Build and test](#build-and-test)). The build script only builds for the Mac it runs on.
@@ -76,8 +76,9 @@ Manual repairs ask for confirmation. Automatic repairs require explicitly enabli
   - reconnect Tailscale by running `tailscale down` and then `tailscale up`.
 
   The helper never touches Astrill's or Tailscale's own routes or settings. The result is checked again before it is reported.
-- **When Astrill is off** (no split-default routes and no tunnel interface with an IPv4 address outside `100.64/10`), the status reflects Tailscale alone instead of reporting a route problem. A VPN tunnel that is still up without its routes stays a route problem, and self-healing leaves it alone. With Astrill off, self-healing reconnects Tailscale if it stays offline (once per network, until Tailscale has been online again) or if a physical interface holds the whole `100.64/10`. It does so only after a public HTTPS check bound to the physical default interface succeeds, so a network outage never triggers it.
-- **Reconnect Tailscale…** runs `tailscale down` and then `tailscale up`. It runs only while Astrill looks healthy, or is off with the internet reachable directly, and at most once every 2 minutes.
+- **When Astrill is off** (no split-default routes and no tunnel interface with an IPv4 address outside `100.64/10`), the status reflects Tailscale alone instead of reporting a route problem. A VPN tunnel that is still up without its routes (for example Astrill disconnected but its tunnel still open) stays a route problem in the status.
+- **When Astrill routes no traffic** (off, or disconnected with its tunnel still up), self-healing reconnects Tailscale if, over three checks in a row, Tailscale stays offline, keeps health warnings or has no `100.64/10` route, or a physical interface holds the whole `100.64/10`. A Tailscale still bound to the disconnected tunnel typically shows this way, and a reconnect makes it rebind to the physical network. Each episode gets one reconnect per network, until Tailscale has been online without warnings again. It happens only after a public HTTPS check bound to the physical default interface succeeds, so a network outage never triggers it.
+- **Reconnect Tailscale…** runs `tailscale down` and then `tailscale up`. It runs only while Astrill looks healthy, or routes no traffic with the internet reachable directly, and at most once every 2 minutes.
 - **Tailscale Route Binding…**: see [below](#tailscale-route-binding).
 
 VPN Guardian never controls Astrill. **Open Astrill** only opens the Astrill app.
@@ -218,7 +219,7 @@ Neither argument notarizes anything. `scripts/build-app.sh` builds just the app 
 
 ## Testing status
 
-No live installer or uninstaller run was part of the release checks for v1.0.0 or v1.0.1. The helper's new `100.64/10` removal is covered by fixture tests and a read-only check against one real routing table; the delete itself has not been run on a real system. Neither the package's preinstall and postinstall scripts nor the uninstall commands have been run on a real system.
+No live installer or uninstaller run was part of the release checks for v1.0.0, v1.0.1 or v1.0.2. The helper's new `100.64/10` removal is covered by fixture tests and a read-only check against one real routing table; the delete itself has not been run on a real system. Neither the package's preinstall and postinstall scripts nor the uninstall commands have been run on a real system.
 
 `scripts/test-packaging.py` runs a modified copy of the maintenance utility as a normal user inside a temporary folder:
 
