@@ -99,10 +99,11 @@ public actor SessionRepairCoordinator {
         return true
     }
 
-    /// Any check that sees Tailscale healthy, including the app's own read-only ones while the coordinator is idle,
-    /// ends the episode, so a later one on the same network may be reconnected again.
-    public func noteTailscaleState(_ state: TailscaleState) {
-        if case .running(online: true, healthCount: 0, _) = state { directReconnectNetwork = nil }
+    /// Any check that sees Tailscale healthy (online, no warnings, its route on its interface), including the app's
+    /// own read-only ones while the coordinator is idle, ends the episode, so a later one may be reconnected again.
+    public func noteTailscaleState(_ s: Snapshot) {
+        guard case .running(online: true, healthCount: 0, _) = s.tailscale, case .viaTunnel = s.tailscaleRoute else { return }
+        directReconnectNetwork = nil
     }
 
     /// Manual stop: forget any pending restore so no further `up` is attempted.
@@ -127,7 +128,7 @@ public actor SessionRepairCoordinator {
             network = observation.network
             directReconnectNetwork = nil
         }
-        noteTailscaleState(observation.snapshot.tailscale)
+        noteTailscaleState(observation.snapshot)
         if let restored = await retryRestore(observation) { return restored }
         if repairs, let finished = await finishDeferredReconnect(observation) { return finished }
         guard repairs else { return .observed }

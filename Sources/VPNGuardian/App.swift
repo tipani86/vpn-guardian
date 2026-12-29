@@ -178,7 +178,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         if snapshot?.overall != s.overall { log(s.overall.title) }
         snapshot = s
-        await coordinator.noteTailscaleState(s.tailscale)
+        await coordinator.noteTailscaleState(s)
         if heal, !monitorOnly {
             let auto = autoHeal
             var due = auto && !s.isHealthy
@@ -205,7 +205,7 @@ final class StatusController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             let after = await Snapshotter.take(probeURL: endpoint)
             snapshot = after
             verified = after
-            await coordinator.noteTailscaleState(after.tailscale)
+            await coordinator.noteTailscaleState(after)
         }
         if case .routeRepair(.unavailable) = result { helperStatus = await HelperStatus.read() }
         let text = "\(source): \(RepairReport.label(result, verified: verified))"
