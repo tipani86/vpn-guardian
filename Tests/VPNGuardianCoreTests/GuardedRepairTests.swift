@@ -322,16 +322,51 @@ final class GuardedRepairTests: XCTestCase {
         s.set(statusKey, [ok(offline)])
         let later = await checks(c, clock, at: Array(stride(from: 400.0, to: 1600, by: 10)))
         XCTAssertFalse(later.contains(.reconnected))
-        XCTAssertTrue(later.contains(.reconnectSkipped("Tailscale stayed offline after a reconnect on this network")))
+        XCTAssertTrue(later.contains(.reconnectSkipped("Tailscale stayed unhealthy after a reconnect on this network")))
+        // Online but still warning, or without its route, is not recovery: the guard holds.
+        func seen(_ health: Int, _ route: TailscaleRoute) -> Snapshot {
+            Snapshot(date: Date(), astrill: .off, tailscale: .running(online: true, healthCount: health, ipv4: "100.101.102.103"),
+                     tailscaleInterface: "utun3", tailscaleRoute: route, probe: .notConfigured)
+        }
+        await c.noteTailscaleState(seen(1, .viaTunnel(interface: "utun3")))
+        await c.noteTailscaleState(seen(0, .missing))
+        let warned = await checks(c, clock, at: Array(stride(from: 1600.0, to: 2000, by: 10)))
+        XCTAssertFalse(warned.contains(.reconnected))
         XCTAssertEqual(s.count(downKey), 1)
 
         // Online again, seen only by the app's own read-only check (the coordinator is idle while healthy), then a
         // new offline episode on the same network: it is reconnected again.
-        await c.noteTailscaleState(.running(online: true, healthCount: 0, ipv4: "100.101.102.103"))
+        await c.noteTailscaleState(seen(0, .viaTunnel(interface: "utun3")))
         s.set(statusKey, Array(repeating: ok(offline), count: 4) + [ok(stoppedJSON)])
-        let again = await checks(c, clock, at: [1600, 1610, 1620])
+        let again = await checks(c, clock, at: [3000, 3010, 3020]) // past the cooldown the skips restarted
         XCTAssertEqual(again, [.observed, .observed, .reconnected])
         XCTAssertEqual(s.count(downKey), 2)
+
+        // Astrill disconnected but its tunnel still up (an address in 198.18/15, no split routes): the reported case.
+        // Tailscale online with health warnings is reconnected once.
+        let warning = #"{"BackendState":"Running","Self":{"Online":true,"TailscaleIPs":["100.101.102.103"]},"Health":["x"]}"#
+        let lingering = FakeSystem(netstat: [direct], status: Array(repeating: warning, count: 4) + [stoppedJSON])
+        lingering.set(directCurl, [ok("200")])
+        let clock5 = Locked(0.0)
+        let c5 = coordinator(lingering, clock: clock5, interfaces: Locked(baseInterfaces))
+        let healed = await checks(c5, clock5, at: [0, 10, 20])
+        XCTAssertEqual(healed, [.observed, .observed, .reconnected])
+        XCTAssertEqual(lingering.count(downKey), 1)
+
+        // Online without warnings but the route never came back: one reconnect per episode, not one per cooldown.
+        let routeless = """
+            Destination        Gateway            Flags        Netif Expire
+            default            192.168.1.1        UGScg        en0
+            192.168.1          link#6             UCS          en0
+            """
+        let lost = FakeSystem(netstat: [routeless], status: Array(repeating: runningJSON, count: 4) + [stoppedJSON])
+        lost.set(directCurl, [ok("200")])
+        lost.set(statusKey, Array(repeating: ok(runningJSON), count: 4) + [ok(runningJSON)])
+        let clock6 = Locked(0.0)
+        let c6 = coordinator(lost, clock: clock6, interfaces: noAstrill)
+        let lostResults = await checks(c6, clock6, at: Array(stride(from: 0.0, to: 1500, by: 10)))
+        XCTAssertEqual(lostResults.filter { $0 == .reconnected }.count, 1)
+        XCTAssertEqual(lost.count(downKey), 1)
 
         // Without the internet reachable directly, Tailscale is left alone.
         let unreachable = FakeSystem(netstat: [direct], status: [offline])

@@ -92,6 +92,9 @@ public enum AstrillRoutes: Equatable, Sendable {
         }
     }
 
+    /// No split default at all (off, or disconnected with its tunnel still up): traffic leaves directly.
+    public var noSplitDefault: Bool { self == .off || self == .missing }
+
     public var isProblem: Bool {
         switch self {
         case .missingHostRoute, .mismatchedDefaults, .missing: return true

@@ -56,10 +56,18 @@ final class RecoveryPolicyTests: XCTestCase {
         for (s, f) in [(offline, SafetyFacts(tailscaleIntentOn: true)), // internet not reachable directly
                        (offline, noIntent),
                        (snap(.off), direct),                             // online: nothing to fix
-                       (snap(.missing, .running(online: false, healthCount: 1, ipv4: nil)), direct), // VPN still up
+                       (snap(.missing, .running(online: true, healthCount: 0, ipv4: nil)), direct), // disconnected, Tailscale fine
                        (snap(.off, .running(online: true, healthCount: 0, ipv4: nil), .physicalConflict(interface: "en0")), direct)] {
             var q = RecoveryPolicy()
             XCTAssertEqual(drive(&q, every10s(0, 600), s, f), [:])
+        }
+        // Astrill disconnected with its tunnel still up (`.missing`), or off: health warnings or a lost route also count.
+        for s in [snap(.missing, .running(online: false, healthCount: 1, ipv4: nil)),
+                  snap(.missing, .running(online: true, healthCount: 2, ipv4: nil)),
+                  snap(.off, .running(online: true, healthCount: 1, ipv4: nil)),
+                  snap(.missing, .running(online: true, healthCount: 0, ipv4: nil), .missing)] {
+            var q = RecoveryPolicy()
+            XCTAssertEqual(drive(&q, every10s(0, 30), s, direct), [20: .reconnectTailscale], "\(s.astrill) \(s.tailscale) \(s.tailscaleRoute)")
         }
         // A hotspot holding the whole /10 while Astrill is off.
         var full = direct

@@ -61,8 +61,9 @@ public actor SessionRepairCoordinator {
     /// Bumped on every cancellation so an in-flight check cannot re-claim a restore that was dropped.
     private var restoreEpoch = 0
     private var lastDisconnectAt = -Double.infinity
-    /// The network on which an offline Tailscale (Astrill off) was already reconnected once; cleared once it is online.
-    private var offlineReconnectNetwork: String?
+    /// The network on which an unhealthy Tailscale (no Astrill split default) was already reconnected once; cleared
+    /// once it is online without health warnings.
+    private var directReconnectNetwork: String?
     private let reconnecting = Flag()
 
     /// True while `tailscale down` or a restoring `up` runs: quitting then could leave Tailscale stopped.
@@ -98,10 +99,11 @@ public actor SessionRepairCoordinator {
         return true
     }
 
-    /// Any check that sees Tailscale online, including the app's own read-only ones while the coordinator is idle,
-    /// ends the offline episode, so a later one on the same network may be reconnected again.
-    public func noteTailscaleState(_ state: TailscaleState) {
-        if case .running(online: true, _, _) = state { offlineReconnectNetwork = nil }
+    /// Any check that sees Tailscale healthy (online, no warnings, its route on its interface), including the app's
+    /// own read-only ones while the coordinator is idle, ends the episode, so a later one may be reconnected again.
+    public func noteTailscaleState(_ s: Snapshot) {
+        guard case .running(online: true, healthCount: 0, _) = s.tailscale, case .viaTunnel = s.tailscaleRoute else { return }
+        directReconnectNetwork = nil
     }
 
     /// Manual stop: forget any pending restore so no further `up` is attempted.
@@ -124,9 +126,9 @@ public actor SessionRepairCoordinator {
         if observation.network != network {
             policy.resetStability() // new gateway or physical network: rebuild evidence, keep cooldowns
             network = observation.network
-            offlineReconnectNetwork = nil
+            directReconnectNetwork = nil
         }
-        noteTailscaleState(observation.snapshot.tailscale)
+        noteTailscaleState(observation.snapshot)
         if let restored = await retryRestore(observation) { return restored }
         if repairs, let finished = await finishDeferredReconnect(observation) { return finished }
         guard repairs else { return .observed }
@@ -158,7 +160,7 @@ public actor SessionRepairCoordinator {
             facts.astrillIdentityConfirmed = true
             facts.noConflictingGateway = true
             if facts.tailscaleIntentOn { facts.tunnelPublicIPv4ProbeOK = await inspector.publicProbe(target.tunnel) }
-        } else if facts.tailscaleIntentOn, snapshot.astrill == .off,
+        } else if facts.tailscaleIntentOn, snapshot.astrill.noSplitDefault,
                   let physical = Self.physicalDefault(routes) {
             facts.directPublicIPv4ProbeOK = await inspector.directProbe(physical)
         }
@@ -194,12 +196,12 @@ public actor SessionRepairCoordinator {
         let fresh = await observe()
         if let stop = interruption() { return stop }
         guard stillSupported(fresh, decided, epoch) else { return .reconnectSkipped("conditions changed before disconnect") }
-        // A network that blocks Tailscale (often why Astrill is used) keeps it offline: one try per network, not a loop.
-        if case .running(online: false, _, _) = fresh.snapshot.tailscale, case .viaTunnel = fresh.snapshot.tailscaleRoute {
-            guard offlineReconnectNetwork != decided.network else {
-                return .reconnectSkipped("Tailscale stayed offline after a reconnect on this network")
+        // A network that blocks Tailscale (often why Astrill is used) keeps it unhealthy: one try per network, not a loop.
+        if RecoveryPolicy.isDirectReconnect(fresh.snapshot, fresh.facts) {
+            guard directReconnectNetwork != decided.network else {
+                return .reconnectSkipped("Tailscale stayed unhealthy after a reconnect on this network")
             }
-            offlineReconnectNetwork = decided.network
+            directReconnectNetwork = decided.network
         }
         // A static row via the physical gateway survives down/up, so have the helper remove just that row first.
         // Refused or unavailable falls back to the plain reconnect (e.g. a hotspot's on-link /10).
@@ -255,7 +257,7 @@ public actor SessionRepairCoordinator {
         if case .healthy = o.snapshot.astrill {
             return f.astrillIdentityConfirmed && f.tunnelPublicIPv4ProbeOK && f.noConflictingGateway
         }
-        return o.snapshot.astrill == .off && f.directPublicIPv4ProbeOK
+        return o.snapshot.astrill.noSplitDefault && f.directPublicIPv4ProbeOK
     }
 
     /// The same evidence as when the policy decided, on the same network, with no restore dropped in between.
@@ -285,7 +287,7 @@ public actor SessionRepairCoordinator {
         if let stop = interruption() { return stop }
         let f = o.facts
         guard epoch == restoreEpoch, Self.connectivityVerified(o), o.snapshot.tailscale.isRunning, f.tailscaleIntentOn else {
-            return .reconnectSkipped("needs Tailscale running with its saved intent on, and Astrill verified healthy or off")
+            return .reconnectSkipped("needs Tailscale running with its saved intent on, and Astrill verified healthy or not routing")
         }
         policy.noteReconnect(at: clock())
         return await disconnectAndRestore(network: o.network, epoch: epoch)
